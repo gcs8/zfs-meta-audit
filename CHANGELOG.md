@@ -4,6 +4,7 @@
 
 Initial source package.
 
+* Extend read-only `reconcile --verify-done` to completed touches and add repeatable per-class sampling, bounded parallel checks and field-level change reports.
 * Accept `zdb` hole pointers left past the logical size after truncation without counting them as allocated blocks.
 * Update the one-pool results to about 26,500 large directories moved and report the follow-up audit.
 * Explain when to re-audit after file rewrites before planning fat ZAP work.

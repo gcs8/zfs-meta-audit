@@ -50,7 +50,7 @@ A held snapshot keeps old allocations alive. Current free space and the 120% rew
 
 Keep writers stopped after an uncertain result. Preserve all evidence, including strays. A read-only `reconcile` checks the exact spelling of all names, the expected snapshot inode and a single **different** live inode with the complete link count. It checks full BLAKE2b digests, captured metadata and name and descriptor stability. It compares parent atime, mtime, flags and supported birth time. It does not compare all parent metadata or repair parents. Ctime must remain stable on each side, not match across the two inodes.
 
-* Missing `statx` birth time, a new Linux birth time, a lowered CORE birth time or a partial link group can prevent proof. `--verify-done` uses the same strict comparison. Neither mode proves native rewrites or touches.
+* Missing `statx` birth time, a new Linux birth time, a lowered CORE birth time or a partial link group can prevent proof. `--verify-done` uses the same strict comparison. Neither mode proves native rewrites. [Spot checks](FIX.md#spot-check-completed-operations) also compare completed touches, without making them eligible for recovery.
 * A mismatch may reflect a later change. Keep the hold and inspect files, client activity, ACLs, hashes, links and parents. Don't delete strays or retry blindly.
 
 ## Recover from the held snapshot

@@ -238,6 +238,78 @@ class Plan(Temp):
             self.assertIn(reason,output)
         self.assertIn('nlink',result['reasons']['2'])
 
+    def test_done_directories(self):
+        # Snapshot and live have different children with the same name. Use
+        # dataset roots (whose snapshot inode is not necessarily the live oid).
+        live, snap = self.root/'live', self.root/'snap'
+        for tree in (live, snap):
+            tree.mkdir()
+            (tree/'one').touch()
+        fs = SimpleNamespace(ds='malfixture/data', live=self.stack.enter_context(f.ma.directory(live)),
+                             snap=self.stack.enter_context(f.ma.directory(snap)), dev=live.stat().st_dev,
+                             sdev=snap.stat().st_dev)
+        for ctx in (patch.object(f, 'Filesystem', return_value=fs), patch.object(f.ma, 'check_destination'),
+                    patch.object(f, 'require_root'), patch.object(f, 'birth', return_value=1),
+                    patch.object(f, 'linux_flags', return_value=0)):
+            self.stack.enter_context(ctx)
+        dest, rc = self.make('dirs', '--max-ops', '1')
+        self.assertEqual(rc, 0)
+        journal = dest/'journal.jsonl'
+        doc = json.loads((dest/'manifest.json').read_bytes())
+        op = dict(op='DIR_TOUCH', oid=live.stat().st_ino, paths=['.'], zap='fat', blocks=3,
+                  size=snap.stat().st_size, snapshot=doc['snapshots'][0])
+        def run(result, field='', **changes):
+            raw = f.dump(dict(op, **changes))
+            doc.update(counts={'DIR_TOUCH':1}, rewrite_bytes=0, sha256=f.digest(raw))
+            key = f.digest(f.dump(doc))
+            (dest/'manifest.json').write_bytes(f.dump(doc))
+            (dest/'ops.jsonl').write_bytes(raw)
+            journal.write_bytes(f.dump(dict(manifest=key, events=[[1,'BEGIN'],[1,'DONE']])))
+            journal.chmod(0o600)
+            before = {p:p.read_bytes() for p in dest.iterdir()}
+            for tree in (live, snap):
+                os.utime(tree, ns=(2000000000000000000, 1900000000000000000))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                rc = f.main(['reconcile', str(dest), '--expect-sha256', key, '--verify-done'])
+            self.assertEqual(rc, int(result != 'VERIFIED_DONE'), err.getvalue())
+            receipt = json.loads(out.getvalue().splitlines()[-1])
+            self.assertEqual(receipt['verification']['DIR_TOUCH'][result], 1, err.getvalue())
+            self.assertEqual(receipt['seed'], key)
+            self.assertIn(field, err.getvalue())
+            self.assertNotIn('private', err.getvalue())
+            self.assertEqual(before, {p:p.read_bytes() for p in dest.iterdir()})
+        run('VERIFIED_DONE')
+        with patch.object(f, 'attrs', side_effect=[{b'label':b'private'}, {b'label':b'new'}]):
+            run('UNRESOLVED', 'len=7 sha256=' + f.digest(b'private'))
+        run('CHANGED_SINCE', 'ino', oid=live.stat().st_ino+1)
+        (live/'one').unlink()
+        (live/'one').symlink_to('missing')
+        run('UNRESOLVED', 'd_type')
+        (live/'one').rename(live/'two')
+        run('UNRESOLVED', 'entry_name')
+        (live/'extra').touch()
+        run('UNRESOLVED', 'entry_count')
+
+    def test_verify_done_cli_exclusive(self):
+        base = ['reconcile','plan','--expect-sha256','key']
+        with patch.object(f,'apply') as apply, redirect_stderr(io.StringIO()):
+            for opts in (['--apply','--verify-done'], ['--sample-percent','100'], ['--seed','x'], ['--jobs','1'],
+                         *(['--verify-done','--sample-percent',v] for v in ('nan','0','-1','101','inf'))):
+                with self.assertRaises(SystemExit):
+                    f.main(base+opts)
+            apply.assert_not_called()
+
+    def test_done_sampling(self):
+        def sample(seed, kind, pct=10, order=range(1000)):
+            return {i for i in order if f.sampled(seed, kind, i, pct)}
+        for kind in f.CLASSES:
+            chosen = sample('seed', kind)
+            self.assertTrue(chosen)
+            self.assertEqual(chosen, sample('seed', kind, order=reversed(range(1000))))
+            self.assertNotEqual(chosen, sample('other', kind))
+            self.assertLess(chosen, sample('seed', kind, 20.5))
+            self.assertEqual(len(sample('seed', kind, 100)), 1000)
+
     def test_reconcile_published_links_and_replay(self):
         dest, rc = self.make('recovery','--max-ops','1')
         live, snap = self.root/'live',self.root/'snap'
@@ -302,6 +374,10 @@ class Plan(Temp):
         saved=original; original=journal.read_bytes()
         files=set(dest.iterdir())
         attempt(None,'--verify-done')
+        (live/'b/two').rename(live/'b/other')
+        attempt('CHANGED_SINCE','--verify-done','--jobs','2')
+        (live/'b/other').rename(live/'b/two')
+        os.utime(live/'b',ns=stamp)
         dst.write_bytes(b'y'*30);os.utime(dst,ns=f.times(src.stat()))
         attempt('blake2b','--verify-done')
         self.assertEqual(set(dest.iterdir()),files)

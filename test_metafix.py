@@ -238,7 +238,7 @@ class Plan(Temp):
             self.assertIn(reason,output)
         self.assertIn('nlink',result['reasons']['2'])
 
-    def test_done_directories(self):
+    def done_trees(self):
         # Snapshot and live have different children with the same name. Use
         # dataset roots (whose snapshot inode is not necessarily the live oid).
         live, snap = self.root/'live', self.root/'snap'
@@ -252,6 +252,10 @@ class Plan(Temp):
                     patch.object(f, 'require_root'), patch.object(f, 'birth', return_value=1),
                     patch.object(f, 'linux_flags', return_value=0)):
             self.stack.enter_context(ctx)
+        return live, snap
+
+    def test_done_directories(self):
+        live, snap = self.done_trees()
         dest, rc = self.make('dirs', '--max-ops', '1')
         self.assertEqual(rc, 0)
         journal = dest/'journal.jsonl'
@@ -289,6 +293,49 @@ class Plan(Temp):
         run('UNRESOLVED', 'entry_name')
         (live/'extra').touch()
         run('UNRESOLVED', 'entry_count')
+        (live/'extra').rename(live/'.metafix-leftover')
+        run('UNRESOLVED', 'stage expected=')
+
+    def test_done_sample_coverage(self):
+        live, snap = self.done_trees()
+        dest, rc = self.make('sample')
+        self.assertEqual(rc, 0)
+        doc = json.loads((dest/'manifest.json').read_bytes())
+        for name in ('.', 'one'):
+            os.utime(live/name, ns=f.times((snap/name).stat()))
+        # At 40%, seed selects directory 2 and rewrite 5. Only 1-4
+        # are DONE, so rewrite 3 (lower hash than 4) must be added.
+        directory = dict(op='DIR_TOUCH', snapshot=doc['snapshots'][0], oid=live.stat().st_ino,
+                         paths=['.'], size=snap.stat().st_size, zap='micro', blocks=0)
+        file = dict(directory, op='REWRITE', oid=(snap/'one').stat().st_ino, paths=['one'], size=0, zap='-')
+        bad = max((snap/'one').stat().st_ino, live.stat().st_ino) + 1
+        ops = [dict(directory, oid=bad), directory, file, dict(file, oid=bad+1), dict(file, oid=bad+2)]
+        raw = b''.join(map(f.dump, ops))
+        doc.update(ops=len(ops), counts={'DIR_TOUCH':2, 'REWRITE':3}, rewrite_bytes=0, sha256=f.digest(raw))
+        key = f.digest(f.dump(doc))
+        (dest/'manifest.json').write_bytes(f.dump(doc))
+        (dest/'ops.jsonl').write_bytes(raw)
+        journal = dest/'journal.jsonl'
+        events = [[n, result] for n in range(1, 6) for result in ('BEGIN', 'DONE' if n < 5 else 'SKIP:CHANGED')]
+        journal.write_bytes(f.dump(dict(manifest=key, events=events)))
+        journal.chmod(0o600)
+        def sample(percent, status):
+            with patch.object(f, 'safe_linux'), patch.object(f, 'proof_birth', return_value=1), \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                rc = f.main(['reconcile', str(dest), '--expect-sha256', key, '--verify-done',
+                             '--sample-percent', percent, '--seed', 'seed', '--jobs', '2'])
+            self.assertEqual(rc, status, err.getvalue())
+            lines = out.getvalue().splitlines()
+            return json.loads(lines[-1])['verification'], lines, err.getvalue()
+        proof, lines, _ = sample('40', 0)
+        self.assertEqual([line.split()[1] for line in lines if line.startswith('op ')], ['2', '3'])
+        for kind in ('DIR_TOUCH', 'REWRITE'):
+            self.assertEqual((proof[kind]['checked'], proof[kind]['VERIFIED_DONE'], proof[kind]['SKIPPED']), (1, 1, 1))
+        proof, _, err = sample('60', 1)  # Now the bad directory 1 also qualifies.
+        self.assertIn('op 1 ', err)
+        self.assertEqual(proof['DIR_TOUCH']['checked'], 2)
+        with patch.object(f, 'cover_done'):
+            self.assertIn('no DONE rows checked for REWRITE', sample('40', 1)[2])
 
     def test_verify_done_cli_exclusive(self):
         base = ['reconcile','plan','--expect-sha256','key']
@@ -374,12 +421,36 @@ class Plan(Temp):
         saved=original; original=journal.read_bytes()
         files=set(dest.iterdir())
         attempt(None,'--verify-done')
+        os.utime(live/'b',ns=(stamp[0],stamp[1]+10**12))
+        attempt('UNRESOLVED parent metadata','--verify-done')
+        stray.touch();os.utime(live/'b',ns=stamp)
+        attempt('UNRESOLVED stray stage','--verify-done')
+        dst.rename(live/'a/other')
+        attempt('UNRESOLVED stray stage','--verify-done')
+        (live/'a/other').rename(dst);stray.unlink()
+        src.rename(snap/'a/other')
+        attempt('UNRESOLVED missing exact name','--verify-done')
+        (snap/'a/other').rename(src)
+        for tree in (live,snap): os.utime(tree/'a',ns=stamp)
+        lstat = os.lstat
+        live_parent = (live/'a').stat().st_ino
+        def denied(name, **kw):
+            if name == b'one' and os.fstat(kw['dir_fd']).st_ino == live_parent:
+                raise PermissionError(errno.EACCES, 'denied')
+            return lstat(name, **kw)
+        with patch.object(os, 'lstat', denied):
+            attempt('UNRESOLVED PermissionError','--verify-done')
         (live/'b/two').rename(live/'b/other')
         attempt('CHANGED_SINCE','--verify-done','--jobs','2')
         (live/'b/other').rename(live/'b/two')
         os.utime(live/'b',ns=stamp)
         dst.write_bytes(b'y'*30);os.utime(dst,ns=f.times(src.stat()))
-        attempt('blake2b','--verify-done')
+        attempt('UNRESOLVED published copy mismatch at blake2b','--verify-done')
+        os.utime(dst,ns=(1,src.stat().st_mtime_ns+10**9))
+        attempt('CHANGED_SINCE published copy mismatch at mtime,blake2b','--verify-done')
+        dst.chmod(src.stat().st_mode ^ 0o100)
+        attempt('UNRESOLVED published copy mismatch at mode,mtime,blake2b','--verify-done')
+        dst.chmod(src.stat().st_mode)
         self.assertEqual(set(dest.iterdir()),files)
         dst.write_bytes(b'x'*30);os.utime(dst,ns=f.times(src.stat()))
         original=saved;journal.write_bytes(original)

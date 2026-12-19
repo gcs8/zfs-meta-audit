@@ -1717,24 +1717,37 @@ def name_parent(root, raw, dev, live, spot):
 
 def proof_names(root, names, dev, op, live, pinned_stat=None, spot=False):
     first = pinned_stat
+    changed = None
     for raw in names:
-        with exact_parent(root, raw, dev, live, spot) as (parent, leaf):
-            st = os.lstat(leaf, dir_fd=parent)
-            if live and op['op'] == 'REWRITE' and st.st_ino == op['oid']:
-                raise Mismatch('original inode', {'ino':('different from %d' % op['oid'], st.st_ino)})
-            if first is None:
-                first = st
-            expected = first.st_ino if live and op['op'] == 'REWRITE' else op['oid']
-            verify('live link' if live else 'snapshot link', error=ChangedSince if live and spot else Mismatch,
-                   dev=(dev, st.st_dev), ino=(expected, st.st_ino),
-                   regular=(True, stat.S_ISREG(st.st_mode)), nlink=(len(names), st.st_nlink),
-                   size=(op['size'], st.st_size), **stat_pairs(first, st, 'mtime_ns ctime_ns'))
+        try:
+            with exact_parent(root, raw, dev, live, spot) as (parent, leaf):
+                st = os.lstat(leaf, dir_fd=parent)
+                if live and op['op'] == 'REWRITE' and st.st_ino == op['oid']:
+                    raise Mismatch('original inode', {'ino':('different from %d' % op['oid'], st.st_ino)})
+                if first is None:
+                    first = st
+                expected = first.st_ino if live and op['op'] == 'REWRITE' else op['oid']
+                verify('live link' if live else 'snapshot link', error=ChangedSince if live and spot else Mismatch,
+                       dev=(dev, st.st_dev), ino=(expected, st.st_ino),
+                       regular=(True, stat.S_ISREG(st.st_mode)), nlink=(len(names), st.st_nlink),
+                       size=(op['size'], st.st_size), **stat_pairs(first, st, 'mtime_ns ctime_ns'))
+        except ChangedSince as exc:
+            # A later link's parent may still contain a stray stage.
+            changed = changed or exc
+    if changed:
+        raise changed
     return first
 
 
 def prove_published(op, fs, meter=None):
     check(op['op'] == 'REWRITE', 'only published copy REWRITE can be reconciled')
     return prove_file(op, fs, meter)
+
+
+def edit_mismatch(label, diffs):
+    # An apparent edit cannot explain independent metadata differences.
+    error = ChangedSince if diffs.keys() <= {'mtime', 'blake2b'} else Mismatch
+    return error(label, diffs)
 
 
 def prove_file(op, fs, meter):
@@ -1766,7 +1779,7 @@ def prove_file(op, fs, meter):
         # new mtime is distinguishable from a digest-only proof failure.
         edited = spot and old_hash != new_hash and before[4][1] != after[4][1]
         verify_meta('published copy mismatch' if op['op'] == 'REWRITE' else 'touched file mismatch',
-                    before, after, error=ChangedSince if edited else Mismatch, blake2b=(old_hash, new_hash))
+                    before, after, error=edit_mismatch if edited else Mismatch, blake2b=(old_hash, new_hash))
         for (root, dev, live), (fd, st) in zip(sides, pinned):
             proof_names(root, names, dev, op, live, st, spot)
             verify('changed during proof', **stat_pairs(st, os.fstat(fd),
@@ -1864,12 +1877,46 @@ def prove_directory(op, fs):
         return op['oid']
 
 
+def sample_hash(seed, kind, n):
+    return digest(dump([seed, kind, n]))
+
+
 def sampled(seed, kind, n, percent):
     if percent == 100:
         return True
     numerator, denominator = percent.as_integer_ratio()
-    roll = int(digest(dump([seed, kind, n])), 16)
+    roll = int(sample_hash(seed, kind, n), 16)
     return roll * 100 * denominator < (numerator << 256)
+
+
+def cover_done(db, root, manifest, seed):
+    # Only journal replay tells us which classes missed every DONE row.
+    missing = db.execute("""SELECT phase FROM jobs WHERE result='DONE'
+                            EXCEPT SELECT phase FROM jobs WHERE result='DONE' AND raw IS NOT NULL""")
+    extra = set()
+    for phase, in missing:
+        rows = db.execute("SELECT id FROM jobs WHERE result='DONE' AND phase=?", (phase,))
+        best = None
+        for n, in rows:
+            if STOP.is_set():
+                raise KeyboardInterrupt
+            rank = (sample_hash(seed, CLASSES[phase], n), n)
+            if best is None or rank < best:
+                best = rank
+        if best is not None:
+            extra.add(best[1])
+    if extra:
+        # Recover at most one discarded payload per class. Authenticate
+        # the entire stream again before using any of these bytes.
+        h = hashlib.sha256()
+        with regular(root, 'ops.jsonl') as f:
+            for n, raw in enumerate(lines(f, h), 1):
+                if STOP.is_set():
+                    raise KeyboardInterrupt
+                if n in extra:
+                    db.execute('UPDATE jobs SET raw=? WHERE id=?', (raw, n))
+        check(h.hexdigest() == manifest['sha256'], 'plan mismatch')
+        db.commit()
 
 
 def verify_one(op, fs):
@@ -1899,6 +1946,7 @@ def verify_completed(db, fs, args, counts, summary, progress):
         result, detail, hashed, fatal = future.result()
         stats = summary[op['op']]
         stats[result] += 1
+        stats['checked'] += 1
         stats['bytes_hashed'] += hashed
         counts[result] += 1
         name = op['snapshot']
@@ -1925,6 +1973,8 @@ def verify_completed(db, fs, args, counts, summary, progress):
             progress.message = 'verify-done op %d: %s' % (n, dict(counts))
         while pending:
             collect()
+    for phase, in db.execute("SELECT DISTINCT phase FROM jobs WHERE result='DONE'"):
+        check(summary[CLASSES[phase]]['checked'], 'no DONE rows checked for ' + CLASSES[phase])
     check(not counts['UNRESOLVED'] and not counts['CHANGED_SINCE'], 'not all sampled operations verified')
 
 
@@ -1979,7 +2029,7 @@ def apply(args):
         if verify_done:
             seed = key if args.seed is None else args.seed
             percent = args.sample_percent if args.sample_percent is not None else 100
-            summary = {kind:dict(VERIFIED_DONE=0, CHANGED_SINCE=0, UNRESOLVED=0, SKIPPED=0, bytes_hashed=0)
+            summary = {kind:dict(VERIFIED_DONE=0, CHANGED_SINCE=0, UNRESOLVED=0, SKIPPED=0, checked=0, bytes_hashed=0)
                        for kind in CLASSES}
             def select(kind, n):
                 return sampled(seed, kind, n, percent)
@@ -2027,6 +2077,8 @@ def apply(args):
                 if verify_done:
                     # Recovery's global stage walk would abort on the first missing
                     # live path. Spot checks inspect only sampled DONE rows instead.
+                    if percent < 100:
+                        cover_done(db, root, manifest, seed)
                     verify_completed(db, fs, args, counts, summary, progress)
                 else:
                     args.blocked = preflight(db, fs, args)

@@ -1,0 +1,10 @@
+snapshot	object	path	type	size	dnsize	spill	dnode_block_vdev_class	zap_raidz_blocks	zap_special_blocks	indirect_raidz_blocks	indirect_special_blocks	class	rewrite_reason	dnode_offset	dnode_vdev	dnode_extra_vdevs	lsize	links	l0_vdev_counts	indirect_vdev_counts	extra_vdev_counts	gang_blocks	excluded	zap_kind	spill_vdev	spill_vdev_id	spill_extra_vdevs	spill_touch
+tank/photos@before	2	album	directory	5	512	0	raidz	0	0	0	0	TOUCH	-	0	0	0	512	2	-	-	-	0	0	micro	-	-	-	0
+tank/photos@before	3	album/notes.txt	file	5	512	0	raidz	0	0	0	0	TOUCH	-	0	0	0	512	1	0:1	-	-	0	0	-	-	-	-	0
+tank/photos@before	4	album/image.raw	file	1048576	512	0	raidz	0	0	1	0	REWRITE	indirect	0	0	0	1048576	1	0:8	0:1	0:1	0	0	-	-	-	-	0
+tank/photos@before	5	album/tags	file	3	512	1	raidz	0	0	0	0	SPILL_TOUCH	-	0	0	0	512	1	0:1	-	-	0	0	-	raidz-inferred	-	-	1
+tank/photos@before	6	thumbs	directory	98	512	0	raidz	1	0	0	0	TOUCH	-	0	0	0	6656	2	0:1	-	0:1	0	0	micro	-	-	-	0
+tank/photos@before	34	.	directory	4	512	0	raidz	0	0	0	0	TOUCH	-	16384	0	0	512	4	-	-	-	0	0	micro	-	-	-	0
+tank/photos@before	63	thumbs/small-050.jpg	file	0	512	0	raidz	0	0	0	0	TOUCH	-	16384	0	0	512	1	-	-	-	0	0	-	-	-	-	0
+tank/photos@before	95	thumbs/small-082.jpg	file	0	512	0	raidz	0	0	0	0	TOUCH	-	32768	0	0	512	1	-	-	-	0	0	-	-	-	-	0
+tank/photos@before	108	thumbs/small-095.jpg	file	0	512	0	raidz	0	0	0	0	TOUCH	-	49152	0	0	512	1	-	-	-	0	0	-	-	-	-	0

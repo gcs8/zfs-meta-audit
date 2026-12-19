@@ -1,0 +1,19 @@
+# DVA[0] classes: 0=raidz 1=special
+# newest_special_create_txg=14
+# zfs_rewrite_available=no
+# DVA[0] decides placement. Without spill DVAs: raidz-inferred, special-inferred or unknown.
+# REWRITE is file indirect only. SPILL_TOUCH is a same-value SA reset candidate.
+# DIRSPILL and OTHERSPILL need review. DIRSPILL still participates in ZAP/DNODE.
+# selected_paths counts rows; touches_needed weights fat ZAPs by raidz L0 blocks.
+# rewrite_bytes counts file content once. spill_touch_bytes is not rewrite cost.
+# Hardlinks charged to first path (byte order). Top . includes root and root files.
+# Shared blocks count once per top and once per dataset including pathless blocks.
+snapshot	scope	top	objects	spill_count	spill_bytes	raidz_dnode_blocks	touches_needed	rewrite_bytes	rewrite_count	rewrite_indirect_only_bytes	rewrite_both_bytes	dirspill_count	other_spill_count	spill_touch_count	spill_touch_bytes	spill_touch_overlap_count	spill_unknown_count	fat_zap_dirs	selected_paths	touch_objects	ok_objects	zap_raidz_blocks	zap_special_blocks	indirect_raidz_blocks	indirect_special_blocks	spill_special_inferred_count
+# tank/photos@after guid=<snapshot-guid> names=102 skipped_other_dev=0
+# spill_inference tank/photos@after dataset_txg=9 snapshot_txg=29 receive_veto=False foreign_or_unverified=False margin=1000
+tank/photos@after	dataset	-	102	1	3	2	4	0	0	0	0	0	0	1	3	0	1	0	4	46	55	1	0	0	1	0
+tank/photos@after	top	.	1	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+tank/photos@after	top	album	4	1	3	0	1	0	0	0	0	0	0	1	3	0	1	0	1	0	3	0	0	0	1	0
+tank/photos@after	top	thumbs	97	0	0	2	3	0	0	0	0	0	0	0	0	0	0	0	3	46	51	1	0	0	0	0
+# tank/photos@after pathless=6 pathless_spill=0 raidz_blocks_without_eligible_touch=0 unselected_zap_dirs=0 unselected_spill_files=0
+COMPLETE

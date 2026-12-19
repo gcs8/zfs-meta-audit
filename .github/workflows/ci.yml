@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ github.event.repository.private && 'zfs-meta-audit-native' || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.12']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile outside the checkout
+        run: python -I -B -X pycache_prefix="$RUNNER_TEMP/pycache" -m compileall -q *.py
+      - name: Unit tests (no pool or root required)
+        run: python -I -B -m unittest discover -s . -p 'test_*.py' -v
+      - name: Check both entry points
+        run: |
+          python -I -B metaaudit.py --version
+          python -I -B metafix.py --version
+
+  lint:
+    runs-on: ${{ github.event.repository.private && 'zfs-meta-audit-native' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check lab scripts without running them
+        run: shellcheck lab_metaaudit.sh lab_metafix.sh

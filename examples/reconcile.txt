@@ -1,0 +1,3 @@
+manifest <sha256> reconcile
+op 2 tank/photos@before 4 VERIFIED_DONE ino 130 blake2b c42bfe7aa1486e5645f0276a71f3e8f6cfc343bf8e48f2e03b3f6ed9ac34916d9a1b58387c8e90e980b184796bc68e2a6b3df4f0684f553057b0420ee93ef89e
+{"allow_birthtime_to_mtime":false,"allow_live_micro":false,"apply":false,"counts":{"VERIFIED_DONE":1},"fat_batch":1,"manifest":"<sha256>","mode":"reconcile","status":"DRY_RUN"}

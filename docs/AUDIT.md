@@ -31,7 +31,9 @@ python3 -IB metaaudit.py tank tank/photos tank/video --snapshot before \
 
 ### Load on the pool
 
-Start with `--jobs 1`. The walk and `zdb` overlap. A full queue can pause `zdb`. Expect longer runs with more names, blocks and disk contention. Time a representative dataset before scheduling a large scan. Every 60 seconds stderr shows the current phase or latest count. Repeated messages alone don't prove a stall or progress.
+Start with `--jobs 1`. The walk and `zdb` overlap. A full queue can pause `zdb`. Expect longer runs with more names, blocks and disk contention. Every 60 seconds stderr shows the current phase or latest count. Repeated messages alone don't prove a stall or progress.
+
+A repeat audit can be much faster while metadata is still cached in ARC. One scan took 1 h 45 min cold and 17 min warm on the same datasets. Time a cold run before planning your window.
 
 Watch client latency, pool I/O, memory and scratch. SQLite's 256 MiB cache budget doesn't cap process memory. Very wide directories can need more.
 

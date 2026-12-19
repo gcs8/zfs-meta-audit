@@ -137,6 +137,8 @@ Check status immediately. Never pipe a live apply. Use a fresh private log outsi
 3. In an exclusive window, use `--class DIR_TOUCH` without `--micro-only` for remaining directories. This includes any remaining micro directories. Start fat sampling with a small `--max-ops` and `--fat-batch 1`.
 4. Leave expensive files for last. Plan `--class REWRITE` with a small byte budget. Check the selected engine and birth-time policy. Keep writers stopped while verifying each batch.
 
+If you run file rewrites before tackling large (fat ZAP) directories, audit a fresh snapshot before planning the directory pass. Rewrites fixed about 37% of the large directories in [one run](../README.md#tested-on) as a side effect. Planning from the old audit just gives `CHANGED` skips for those directories.
+
 For example, after setting `plan` to a **new** path, a bounded rewrite plan is:
 
 ```sh

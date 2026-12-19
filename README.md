@@ -136,13 +136,17 @@ Linux copy mode skips rewrites without [explicit consent to new birth times](doc
 | 64-bit Linux, OpenZFS 2.2.2 | File-backed lab pools, snapshot walk, placement and copy tests. | Copy gets a new birth time and requires explicit consent. |
 | Other OpenZFS 2.1 through 2.4 builds | Parser targets these output formats. | Not a live compatibility matrix. Test your exact `zdb`. The native `zfs rewrite` path has not been tested on a real pool. |
 
-On a TrueNAS CORE 13 (OpenZFS 2.1.14) pool of seven 6-wide RAIDZ2 groups, about 320 TB allocated, a three-way SSD special mirror was added three months after the pool was created. Over two days in December 2026, the tools:
+On a TrueNAS CORE 13 (OpenZFS 2.1.14) pool of seven 6-wide RAIDZ2 groups, about 320 TB allocated, a three-way SSD special mirror was added three months after the pool was created. In December 2026, the tools:
 
 - touched about 1.7 million small directories (roughly 850,000 in 30 minutes with SMB still serving)
-- moved 25,000 large directories, at about 2.4 per second with `--fat-batch 8`
+- moved about 26,500 large directories, at about 2.4 per second with `--fat-batch 8`
 - rewrote about 740,000 files (4.7 TB) at about 65 MB/s with four workers. Eight workers were no faster.
 
-In those datasets, metadata on the HDDs dropped from about 58 GiB to under 1 GiB. Each copy was checked against the original before it replaced it, and a read-only snapshot check passed for a sample of a few hundred files. One concurrency bug turned up in production: FreeBSD's ACL-to-text name lookups race across threads. The run stopped safely, and the bug was fixed before it continued. These are observations from one pool, not a guarantee for yours.
+In those datasets, metadata on the HDDs dropped from about 58 GiB to under 1 GiB. Each copy was checked against the original before it replaced it, and a read-only snapshot check passed for a sample of a few hundred files. One concurrency bug turned up in production: FreeBSD's ACL-to-text name lookups race across threads. The run stopped safely, and the bug was fixed before it continued.
+
+A fresh audit two days later found no files left needing a rewrite. Two datasets had no directory blocks left on RAIDZ. In the photo datasets, 1,625 large directories still had blocks on RAIDZ because a file rewrite updates only the ZAP leaf where the renamed entry lands. A final large-directory pass moved those directories in about 11 minutes and verified each one live with `zdb`. Four mount-point directories remain on RAIDZ because child datasets hide them from the tools.
+
+These are observations from one pool, not a guarantee for yours.
 
 ## FAQ
 

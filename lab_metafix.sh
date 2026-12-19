@@ -14,12 +14,25 @@ if [ ! -f "$marker" ] || [ -L "$marker" ] || ! contents=$(cat "$marker") ||
     echo 'Refusing: missing or invalid disposable VM marker (see docs/TESTING.md).' >&2
     exit 1
 fi
-# No lab pool exists yet. Even a leftover mal* pool is unexpected.
+# Match whole, literal names. The allowlist never supplies a write target.
+allowlisted() {
+    case " ${LAB_ALLOW_POOLS-} " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+require_allowed_import() {
+    allowlisted "$1" || { echo 'Refusing: unexpected imported pool.' >&2; exit 1; }
+}
 pools=$(zpool list -H -o name) || { echo 'Refusing: cannot list imported pools.' >&2; exit 1; }
 case "$(uname -s)" in
     FreeBSD)
         : "${LAB_BACKING_POOL:?set the disposable backing pool name}"
         case "$LAB_BACKING_POOL" in .|..|boot-pool|freenas-boot|*[!a-zA-Z0-9_.-]*) exit 1;; esac
+        if allowlisted "$LAB_BACKING_POOL"; then
+            echo 'Refusing: allowlisted backing pool.' >&2
+            exit 1
+        fi
         backing_seen=no
         boot_seen=no
         while IFS= read -r pool; do
@@ -28,7 +41,7 @@ case "$(uname -s)" in
                 boot-pool|freenas-boot)
                     [ "$boot_seen" = no ] || exit 1
                     boot_seen=yes ;;
-                *) echo 'Refusing: unexpected imported pool.' >&2; exit 1 ;;
+                *) require_allowed_import "$pool" ;;
             esac
         done <<EOF
 $pools
@@ -38,9 +51,17 @@ EOF
         [ "$(df -P "$parent" | awk 'NR==2 {print $1}')" = "$LAB_BACKING_POOL" ] || exit 1
         ;;
     Linux)
-        [ -z "$pools" ] || { echo 'Refusing: imported pool on Linux.' >&2; exit 1; }
+        while IFS= read -r pool; do
+            [ -z "$pool" ] || require_allowed_import "$pool"
+        done <<EOF
+$pools
+EOF
         parent=/var/tmp
-        case "$(df -P "$parent" | awk 'NR==2 {print $1}')" in /dev/*) ;; *) exit 1;; esac
+        case "$(df -P "$parent" | awk 'NR==2 {print $1}')" in
+            /dev/zvol/*|/dev/zd[0-9]*) exit 1 ;;
+            /dev/*) ;;
+            *) exit 1 ;;
+        esac
         ;;
     *) exit 1;;
 esac
@@ -49,6 +70,10 @@ esac
 tool=$(dirname "$0")/metaaudit.py
 [ -f "$tool" ] || exit 1
 p=mal$(openssl rand -hex 6)
+if allowlisted "$p"; then
+    echo 'Refusing: generated pool name is allowlisted.' >&2
+    exit 1
+fi
 b=$parent/$p
 owned=0
 mkdir "$b"

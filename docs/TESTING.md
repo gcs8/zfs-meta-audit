@@ -36,10 +36,12 @@ zpool list -H -o name
 
 Both scripts require this regular, non-symlink file, a matching `LAB_HOST` and a successful imported-pool listing. Enter the expected hostname literally. Don't derive it from `hostname` at run time. Never import other pools during a run. These checks cannot prove the VM is safe.
 
-| Host | Allowed imports before each run |
+| Host | Allowed imports by default |
 | --- | --- |
 | Linux | None. Even leftover `mal*` pools are refused. |
 | FreeBSD / CORE | The required `LAB_BACKING_POOL` and optionally one boot pool (`boot-pool` or `freenas-boot`). |
+
+If the disposable VM has permanent lab pools, set `export LAB_ALLOW_POOLS="poolA poolB"` in `sh` before either script. Use exact, case-sensitive names separated by spaces, not patterns. Only these extra imports are tolerated. Leave it unset to keep the defaults. Never list a leftover lab pool. The scripts refuse an allowlisted `LAB_BACKING_POOL` or generated pool name. Keep the backing filesystem, temporary space and redirected output off these pools, including their zvols. The marker and `LAB_HOST` are still required.
 
 ### Linux
 

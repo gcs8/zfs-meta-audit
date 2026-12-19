@@ -647,6 +647,10 @@ def restore_dir(fd, st, live=None):
             restore(fd, st)
         elif len(live) == 3:
             restore_live(fd, st, live)
+        else:
+            return  # Incomplete live staging: nothing was restored.
+        # The journal must not record DONE ahead of restored times and flags.
+        os.fsync(fd)
     except Skip:
         # A race must not mask an earlier failure during staging/close.
         if pending is None:
@@ -1466,8 +1470,6 @@ def fat_batch(items, fs, exhausted=0):
                     # failure. Growth must not compound the attempt budget.
                     with saved_dirs([fd]):
                         sample_fat(fd, factor * min(leaves, max(2, op['blocks'])))
-                    with refusal('DIR_SYNC'):
-                        os.fsync(fd)
                     state[oid] = fd, pairs, os.fstat(fd), leaves
                     if not final:
                         pending.append(slot)

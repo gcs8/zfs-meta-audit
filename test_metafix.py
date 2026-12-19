@@ -678,6 +678,34 @@ class Safety(Temp):
         self.assertEqual(f.times(os.fstat(self.fd)),before)
         self.assertEqual(os.listdir(self.fd),[])
 
+    def test_parent_sync_after_restore(self):
+        a = self.root/'a'
+        a.write_bytes(b'a')
+        st = a.stat()
+        info = (1, st.st_mode, 0, 0, f.times(st), None, 0, {}, None)
+        events = []
+        restore, fsync = f.restore, os.fsync
+
+        def restored(fd, saved):
+            restore(fd, saved)
+            events.append(('restore', fd))
+
+        def synced(fd):
+            fsync(fd)
+            events.append(('sync', fd))
+
+        expected = [('restore', self.fd), ('sync', self.fd)]
+        with patch.object(f, 'restore', restored), patch.object(os, 'fsync', synced):
+            with a.open('rb') as h, patch.object(f, 'metadata', return_value=info), patch.object(f, 'copy_meta'):
+                f.replace_file(h.fileno(), [(self.fd, b'a')], st, info)
+            self.assertEqual(events[-2:], expected)
+            events.clear()
+            f.touch_dir(self.fd, dict(zap='micro'), None, SimpleNamespace(apply=True))
+            self.assertEqual(events[-2:], expected)
+        with patch.object(os, 'fsync', side_effect=OSError('sync failed')):
+            with self.assertRaisesRegex(f.Reconcile, 'sync failed'):
+                f.touch_dir(self.fd, dict(zap='micro'), None, SimpleNamespace(apply=True))
+
     def test_uncertain_cleanup_is_not_skipped(self):
         args = SimpleNamespace(apply=True)
         with patch.object(f, 'restore', side_effect=OSError(errno.ENOSPC,'restore')):

@@ -169,6 +169,8 @@ Grouped rounds share a sync and dump. The final round verifies remaining directo
 
 ## Interruptions and recovery
 
+Before recording `DONE`, `metafix` fsyncs each restored directory. Budget one extra directory fsync per micro `DIR_TOUCH`, which can force a ZFS intent log (ZIL) commit.
+
 During apply, press Ctrl-C once and wait. SIGINT and SIGTERM request a stop. In-flight copies, sampling and cleanup can take time. Do not force-kill the process. Keep the snapshot, plan, `journal.jsonl`, `receipt-*.json` and stderr. Journal events use the manifest hash and **one-based line number in `ops.jsonl`**, not the object ID. Each batch records `BEGIN`, then outcomes, with fsync.
 
 The breaker stops after the active batch on a failed live verification, a stat ABI refusal (unexpected OS layout when reading birth time), serious system errors such as I/O failure or no space, or three consecutive `FAT_EXHAUSTED` results. Already started work may have changed directories. Resolve the cause before retrying. A new plan loses the original completion history.

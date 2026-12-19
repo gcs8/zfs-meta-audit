@@ -43,6 +43,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # The self-hosted runner image has no xz; Python's tarfile reads .tar.xz.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
       - name: Install pinned ShellCheck (user space)
         env:
           SC_VERSION: v0.12.0
@@ -53,7 +57,7 @@ jobs:
           mkdir -p "$dir"
           curl -fsSL -o "$dir/sc.tar.xz" "https://github.com/koalaman/shellcheck/releases/download/${SC_VERSION}/shellcheck-${SC_VERSION}.linux.x86_64.tar.xz"
           echo "${SC_SHA256}  $dir/sc.tar.xz" | sha256sum -c -
-          tar -xJf "$dir/sc.tar.xz" -C "$dir"
+          python -I -B -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="data")' "$dir/sc.tar.xz" "$dir"
           echo "$dir/shellcheck-${SC_VERSION}" >> "$GITHUB_PATH"
       - name: Check lab scripts without running them
         run: |

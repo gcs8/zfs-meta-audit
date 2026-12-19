@@ -21,7 +21,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, ExitStack
 from pathlib import Path
 
@@ -77,19 +78,19 @@ class Mismatch(ValueError):
             difference(k, *v) for k, v in diffs.items()))
 
 
-def verify(label, **pairs):
+def verify(label, *, error=Mismatch, **pairs):
     diffs = {k: (a,b) for k,(a,b) in pairs.items() if a != b}
     if diffs:
-        raise Mismatch(label, diffs)
+        raise error(label, diffs)
 
 
-def verify_meta(label, before, after, links=None, observed=None, **extra):
+def verify_meta(label, before, after, links=None, observed=None, *, error=Mismatch, **extra):
     fields = ('size','mode','uid','gid','atime','mtime','birth','flags','attrs','acl')
     def flat(m):
         return m[:4] + m[4] + m[5:]
     a, b = flat(before), flat(after)
     check(len(a) == len(b) == len(fields), 'invalid metadata layout')
-    verify(label, **dict(zip(fields, zip(a,b))), nlink=(links,observed), **extra)
+    verify(label, error=error, **dict(zip(fields, zip(a,b))), nlink=(links,observed), **extra)
 
 
 def stat_pairs(a, b, names):
@@ -762,7 +763,7 @@ def reset(fd, dry):
         os.fsync(fd)
 
 
-def full_hash(fd, size):
+def full_hash(fd, size, meter=None):
     h = hashlib.blake2b()
     off = 0
     while off < size:
@@ -770,6 +771,10 @@ def full_hash(fd, size):
         check(data, 'short hash read')
         h.update(data)
         off += len(data)
+        if meter is not None:
+            meter[0] += len(data)
+            if STOP.is_set():
+                raise KeyboardInterrupt
     check(not os.pread(fd, 1, size), 'file grew')
     return h.digest()
 
@@ -1277,7 +1282,7 @@ def load(root, args):
     return key, manifest
 
 
-def spool(db, root, manifest, live_micro=False):
+def spool(db, root, manifest, live_micro=False, select=None):
     # Work from a private copy of precisely the hashed bytes, not a second
     # open of the operator's potentially shared plan. No external sorts.
     db.executescript('''
@@ -1305,6 +1310,8 @@ def spool(db, root, manifest, live_micro=False):
                   '--allow-live-micro requires exclusively micro DIR_TOUCH and/or DNODE_TOUCH')
             phase = CLASSES.index(op['op'])
             cost = op['size'] if op['op'] == 'REWRITE' else 0
+            if select is not None and not select(op['op'], n):
+                raw = None  # Retain identity + journal state, not unsampled paths.
             db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,NULL,?,?)',
                        (n, raw, phase, cost, op['snapshot'], op['oid'], op['zap'] == 'fat'))
             counts[op['op']] += 1
@@ -1663,14 +1670,33 @@ def proof_birth(fd, info):
     return sec * 10**9 + ns
 
 
+class ChangedSince(Mismatch):
+    """Live name or identity has diverged, not evidence of who changed it."""
+
+
 @contextmanager
-def exact_parent(root, raw, dev, live):
+def exact_parent(root, raw, dev, live, spot=False):
+    try:
+        with name_parent(root, raw, dev, live, spot) as pair:
+            yield pair
+    except OSError as exc:
+        if spot and live and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise ChangedSince('live lookup', {'path':(raw, errno.errorcode[exc.errno])}) from exc
+        raise
+
+
+@contextmanager
+def name_parent(root, raw, dev, live, spot):
     # A case-folding lookup alone does not prove the audited spelling.
     parts = raw.split(b'/')
     with ExitStack() as stack:
         parent = stack.enter_context(opened(root, b'.', DIR))
+        if raw == b'.':
+            yield parent, raw
+            return
         for i, part in enumerate(parts):
-            verify('parent mount', dev=(dev, os.fstat(parent).st_dev))
+            error = ChangedSince if live and spot else Mismatch
+            verify('parent mount', error=error, dev=(dev, os.fstat(parent).st_dev))
             last = i == len(parts)-1
             found = False
             with os.scandir(parent) as entries:
@@ -1683,30 +1709,49 @@ def exact_parent(root, raw, dev, live):
                         if not (live and last):
                             break
             if not found:
-                raise Mismatch('missing exact name', {'path':(raw, None)})
+                raise error('missing exact name', {'path':(raw, None)})
             if not last:
                 parent = stack.enter_context(opened(parent, part, DIR))
         yield parent, parts[-1]
 
 
-def proof_names(root, names, dev, op, live, pinned_stat=None):
+def proof_names(root, names, dev, op, live, pinned_stat=None, spot=False):
     first = pinned_stat
+    changed = None
     for raw in names:
-        with exact_parent(root, raw, dev, live) as (parent, leaf):
-            st = os.lstat(leaf, dir_fd=parent)
-            if live and st.st_ino == op['oid']:
-                raise Mismatch('original inode', {'ino':('different from %d' % op['oid'], st.st_ino)})
-            if first is None:
-                first = st
-            verify('live link' if live else 'snapshot link', dev=(dev, st.st_dev),
-                   ino=(first.st_ino if live else op['oid'], st.st_ino),
-                   regular=(True, stat.S_ISREG(st.st_mode)), nlink=(len(names), st.st_nlink),
-                   size=(op['size'], st.st_size), **stat_pairs(first, st, 'mtime_ns ctime_ns'))
+        try:
+            with exact_parent(root, raw, dev, live, spot) as (parent, leaf):
+                st = os.lstat(leaf, dir_fd=parent)
+                if live and op['op'] == 'REWRITE' and st.st_ino == op['oid']:
+                    raise Mismatch('original inode', {'ino':('different from %d' % op['oid'], st.st_ino)})
+                if first is None:
+                    first = st
+                expected = first.st_ino if live and op['op'] == 'REWRITE' else op['oid']
+                verify('live link' if live else 'snapshot link', error=ChangedSince if live and spot else Mismatch,
+                       dev=(dev, st.st_dev), ino=(expected, st.st_ino),
+                       regular=(True, stat.S_ISREG(st.st_mode)), nlink=(len(names), st.st_nlink),
+                       size=(op['size'], st.st_size), **stat_pairs(first, st, 'mtime_ns ctime_ns'))
+        except ChangedSince as exc:
+            # A later link's parent may still contain a stray stage.
+            changed = changed or exc
+    if changed:
+        raise changed
     return first
 
 
-def prove_published(op, fs):
+def prove_published(op, fs, meter=None):
     check(op['op'] == 'REWRITE', 'only published copy REWRITE can be reconciled')
+    return prove_file(op, fs, meter)
+
+
+def edit_mismatch(label, diffs):
+    # An apparent edit cannot explain independent metadata differences.
+    error = ChangedSince if diffs.keys() <= {'mtime', 'blake2b'} else Mismatch
+    return error(label, diffs)
+
+
+def prove_file(op, fs, meter):
+    spot = meter is not None
     names = validate(op, [op['snapshot']])
     check(not any(part.lower().startswith(PREFIX) for raw in names for part in raw.split(b'/')),
           'reserved stage name')
@@ -1715,8 +1760,8 @@ def prove_published(op, fs):
         pinned = []
         evidence = []
         for root, dev, live in sides:
-            st = proof_names(root, names, dev, op, live)
-            with exact_parent(root, names[0], dev, live) as (parent, leaf):
+            st = proof_names(root, names, dev, op, live, spot=spot)
+            with exact_parent(root, names[0], dev, live, spot) as (parent, leaf):
                 fd = stack.enter_context(opened(parent, leaf, READ | getattr(os, 'O_NOATIME', 0)))
             verify('file changed on open', **stat_pairs(st, os.fstat(fd), 'dev ino size mtime_ns ctime_ns nlink'))
             safe_flags(st)
@@ -1727,12 +1772,16 @@ def prove_published(op, fs):
                     raise Mismatch('unsupported system extattr', {'system_attr':(None, min(keys))})
             info = metadata(fd)
             info = info[:5] + (proof_birth(fd, info),) + info[6:]
-            evidence.append((info, full_hash(fd, op['size']).hex()))
+            evidence.append((info, full_hash(fd, op['size'], meter).hex()))
             pinned.append((fd, st))
         (before, old_hash), (after, new_hash) = evidence
-        verify_meta('published copy mismatch', before, after, blake2b=(old_hash, new_hash))
+        # DONE did not record a replacement inode. A content edit with a
+        # new mtime is distinguishable from a digest-only proof failure.
+        edited = spot and old_hash != new_hash and before[4][1] != after[4][1]
+        verify_meta('published copy mismatch' if op['op'] == 'REWRITE' else 'touched file mismatch',
+                    before, after, error=edit_mismatch if edited else Mismatch, blake2b=(old_hash, new_hash))
         for (root, dev, live), (fd, st) in zip(sides, pinned):
-            proof_names(root, names, dev, op, live, st)
+            proof_names(root, names, dev, op, live, st, spot)
             verify('changed during proof', **stat_pairs(st, os.fstat(fd),
                    'dev ino mode uid gid size nlink atime_ns mtime_ns ctime_ns'))
         return pinned[1][1].st_ino, new_hash
@@ -1747,13 +1796,190 @@ def prove_parents(op, fs):
                    flags=bits, birth=(birth(old, a), birth(new, b)))
 
 
-def reconcile(db, fs, append, counts, diagnose, verify_done=False):
-    if verify_done:
-        check(append is None, '--verify-done is dry-run only')
-        rows = db.execute("SELECT id,raw FROM jobs WHERE result='DONE' AND phase=? ORDER BY id",
-                          (CLASSES.index('REWRITE'),))
-    else:
-        rows = db.execute("SELECT id,raw FROM jobs WHERE result IN ('BEGIN','ERROR') ORDER BY id")
+def entry_type(entry):
+    # Use d_type where available, falling back to lstat for special files
+    # and DT_UNKNOWN. Never follow a child or compare child inode numbers.
+    if entry.is_symlink():
+        return stat.S_IFLNK
+    if entry.is_dir(follow_symlinks=False):
+        return stat.S_IFDIR
+    if entry.is_file(follow_symlinks=False):
+        return stat.S_IFREG
+    return stat.S_IFMT(entry.stat(follow_symlinks=False).st_mode)
+
+
+def entry_pairs(old, new):
+    # Exact byte names even on case-insensitive datasets. Hashes only split
+    # large directories into bounded partitions; they never decide equality.
+    def entries(fd, mask, bucket):
+        with os.scandir(fd) as stream:
+            for entry in stream:
+                if STOP.is_set():
+                    raise KeyboardInterrupt
+                name = os.fsencode(entry.name)
+                if not mask or hash(name) & mask == bucket:
+                    yield name, entry_type(entry)
+
+    before = after = 0
+    diffs = {}
+    pending = [(0, 0)]
+    while pending:
+        mask, bucket = pending.pop()
+        with closing(entries(old, mask, bucket)) as it:
+            expected = dict(itertools.islice(it, 65537))
+        if len(expected) > 65536:
+            check(mask < 2**63-1, 'too many directory hash collisions')
+            pending.extend(((2*mask+1, bucket), (2*mask+1, bucket+mask+1)))
+            continue
+        before += len(expected)
+        for name, kind in entries(new, mask, bucket):
+            after += 1
+            if name.lower().startswith(PREFIX):
+                diffs.setdefault('stage', (None, name))
+            prior = expected.pop(name, None)
+            if prior is None:
+                diffs.setdefault('entry_name', (None, name))
+            elif prior != kind:
+                diffs.setdefault('d_type', ((name, prior), (name, kind)))
+        if expected:
+            diffs.setdefault('entry_name', (next(iter(expected)), None))
+    return dict(diffs, entry_count=(before, after))
+
+
+def prove_directory(op, fs):
+    raw, = validate(op, [op['snapshot']])
+    sides = [(fs.snap, fs.sdev, False), (fs.live, fs.dev, True)]
+    with ExitStack() as stack:
+        pinned = []
+        for root, dev, live in sides:
+            with exact_parent(root, raw, dev, live, spot=True) as (parent, leaf):
+                st = os.lstat(leaf, dir_fd=parent)
+                if live:
+                    verify('live directory', error=ChangedSince, dev=(dev, st.st_dev),
+                           ino=(op['oid'], st.st_ino), directory=(True, stat.S_ISDIR(st.st_mode)))
+                else:
+                    # A snapshot mount root can have a synthetic inode.
+                    verify('snapshot directory', dev=(dev, st.st_dev), size=(op['size'], st.st_size),
+                           ino=(op['oid'] if raw != b'.' else st.st_ino, st.st_ino))
+                fd = stack.enter_context(opened(parent, leaf, DIR))
+                verify('directory changed on open', **stat_pairs(st, os.fstat(fd), 'dev ino ctime_ns'))
+                pinned.append((fd, st))
+        (old, _), (new, _) = pinned
+        extra = entry_pairs(old, new)
+        if not BSD:
+            extra['linux_flags'] = linux_flags(old), linux_flags(new)
+        verify_meta('directory mismatch', metadata(old), metadata(new), **extra)
+        for (root, dev, live), (fd, st) in zip(sides, pinned):
+            with exact_parent(root, raw, dev, live, spot=True) as (parent, leaf):
+                verify('directory name changed', **stat_pairs(st, os.lstat(leaf, dir_fd=parent), 'dev ino'))
+            verify('directory changed during proof', **stat_pairs(st, os.fstat(fd),
+                   'dev ino mode uid gid size atime_ns mtime_ns ctime_ns'))
+        return op['oid']
+
+
+def sample_hash(seed, kind, n):
+    return digest(dump([seed, kind, n]))
+
+
+def sampled(seed, kind, n, percent):
+    if percent == 100:
+        return True
+    numerator, denominator = percent.as_integer_ratio()
+    roll = int(sample_hash(seed, kind, n), 16)
+    return roll * 100 * denominator < (numerator << 256)
+
+
+def cover_done(db, root, manifest, seed):
+    # Only journal replay tells us which classes missed every DONE row.
+    missing = db.execute("""SELECT phase FROM jobs WHERE result='DONE'
+                            EXCEPT SELECT phase FROM jobs WHERE result='DONE' AND raw IS NOT NULL""")
+    extra = set()
+    for phase, in missing:
+        rows = db.execute("SELECT id FROM jobs WHERE result='DONE' AND phase=?", (phase,))
+        best = None
+        for n, in rows:
+            if STOP.is_set():
+                raise KeyboardInterrupt
+            rank = (sample_hash(seed, CLASSES[phase], n), n)
+            if best is None or rank < best:
+                best = rank
+        if best is not None:
+            extra.add(best[1])
+    if extra:
+        # Recover at most one discarded payload per class. Authenticate
+        # the entire stream again before using any of these bytes.
+        h = hashlib.sha256()
+        with regular(root, 'ops.jsonl') as f:
+            for n, raw in enumerate(lines(f, h), 1):
+                if STOP.is_set():
+                    raise KeyboardInterrupt
+                if n in extra:
+                    db.execute('UPDATE jobs SET raw=? WHERE id=?', (raw, n))
+        check(h.hexdigest() == manifest['sha256'], 'plan mismatch')
+        db.commit()
+
+
+def verify_one(op, fs):
+    meter = [0]
+    try:
+        if directory_op(op):
+            detail = ('ino', prove_directory(op, fs))
+        else:
+            if op['op'] == 'REWRITE':
+                ino, value = prove_published(op, fs, meter)
+                prove_parents(op, fs)
+            else:
+                ino, value = prove_file(op, fs, meter)
+            detail = ('ino', ino, 'blake2b', value)
+        return 'VERIFIED_DONE', detail, meter[0], None
+    except (ValueError, OSError, Skip) as exc:
+        result = 'CHANGED_SINCE' if isinstance(exc, ChangedSince) else 'UNRESOLVED'
+        fatal = isinstance(exc, StatABI) or getattr(exc, 'errno', None) in SYSTEM_ERRORS
+        return result, (error_reason(exc)[:6000],), meter[0], exc if fatal else None
+
+
+def verify_completed(db, fs, args, counts, summary, progress):
+    # Never submit the entire cursor to Executor.map (eager in Python 3.9).
+    pending = deque()
+    def collect():
+        n, op, future = pending.popleft()
+        result, detail, hashed, fatal = future.result()
+        stats = summary[op['op']]
+        stats[result] += 1
+        stats['checked'] += 1
+        stats['bytes_hashed'] += hashed
+        counts[result] += 1
+        name = op['snapshot']
+        if not name.isprintable() or len(name) > 420:
+            name = preview(name)
+        print('op', n, name, op['oid'], result, *detail,
+              file=sys.stdout if result == 'VERIFIED_DONE' else sys.stderr, flush=True)
+        if fatal:
+            raise fatal
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as workers:
+        rows = db.execute("SELECT id,phase,raw FROM jobs WHERE result='DONE' ORDER BY id")
+        for n, phase, raw in rows:
+            if STOP.is_set():
+                raise KeyboardInterrupt
+            if raw is None:
+                summary[CLASSES[phase]]['SKIPPED'] += 1
+                counts['SKIPPED'] += 1
+                continue
+            op = json.loads(raw)
+            pending.append((n, op, workers.submit(verify_one, op, fs[op['snapshot']])))
+            if len(pending) >= args.jobs * 2:
+                collect()
+            progress.message = 'verify-done op %d: %s' % (n, dict(counts))
+        while pending:
+            collect()
+    for phase, in db.execute("SELECT DISTINCT phase FROM jobs WHERE result='DONE'"):
+        check(summary[CLASSES[phase]]['checked'], 'no DONE rows checked for ' + CLASSES[phase])
+    check(not counts['UNRESOLVED'] and not counts['CHANGED_SINCE'], 'not all sampled operations verified')
+
+
+def reconcile(db, fs, append, counts, diagnose):
+    rows = db.execute("SELECT id,raw FROM jobs WHERE result IN ('BEGIN','ERROR') ORDER BY id")
     for n, raw in rows:
         if STOP.is_set():
             raise KeyboardInterrupt
@@ -1772,7 +1998,7 @@ def reconcile(db, fs, append, counts, diagnose, verify_done=False):
             continue
         if STOP.is_set():
             raise KeyboardInterrupt
-        result = 'VERIFIED_DONE' if verify_done else 'RECONCILED_DONE' if append else 'WOULD_RECONCILE'
+        result = 'RECONCILED_DONE' if append else 'WOULD_RECONCILE'
         if append:
             append([[n, result]], {str(n): 'ino=%d blake2b=%s' % (ino, value)})
         counts[result] += 1
@@ -1786,6 +2012,8 @@ def require_root():
 
 def apply(args):
     recovering = args.mode == 'reconcile'
+    verify_done = recovering and args.verify_done
+    check(not (verify_done and args.apply), '--verify-done is dry-run only')
     require_root()
     check(sys.platform.startswith(('freebsd', 'linux')), 'unsupported OS')
     check(recovering or not args.apply or args.quiesced or args.allow_live_micro, 'stop writers and supply --quiesced')
@@ -1797,6 +2025,21 @@ def apply(args):
         check(st.st_uid == os.geteuid() and not st.st_mode & 7, 'unsafe plan owner/mode')
         fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
         key, manifest = load(root, args)
+        select = None
+        if verify_done:
+            seed = key if args.seed is None else args.seed
+            percent = args.sample_percent if args.sample_percent is not None else 100
+            summary = {kind:dict(VERIFIED_DONE=0, CHANGED_SINCE=0, UNRESOLVED=0, SKIPPED=0, checked=0, bytes_hashed=0)
+                       for kind in CLASSES}
+            def select(kind, n):
+                return sampled(seed, kind, n, percent)
+            print('verify-done seed', ascii(seed), 'sample_percent', percent, flush=True)
+            progress = ma.Progress()
+            done = threading.Event()
+            reporter = threading.Thread(target=progress.log, args=(done,), daemon=True)
+            reporter.start()
+            stack.callback(reporter.join)
+            stack.callback(done.set)
         pools = {}
         fs = {k: Filesystem(stack, k, manifest['guids'].get(k), args.cachefile, pools)
               for k in manifest['snapshots']}
@@ -1819,18 +2062,32 @@ def apply(args):
         args.diagnose = diagnose
         status = 'FAILED'
         try:
-            verify_done = recovering and args.verify_done
             index = closing(sqlite3.connect(':memory:')) if verify_done else ma.index(protected, loc)
             with index as db, ExitStack() as resources:
-                spool(db, root, manifest, args.allow_live_micro)
+                if verify_done:
+                    # Limit the private index to 2 GiB. Fail closed rather than spill to disk.
+                    db.execute('PRAGMA temp_store=MEMORY')
+                    pages = (2 << 30) // db.execute('PRAGMA page_size').fetchone()[0]
+                    db.execute('PRAGMA max_page_count=%d' % pages)
+                    progress.message = 'verify-done validating ops'
+                spool(db, root, manifest, args.allow_live_micro, select)
+                if verify_done:
+                    progress.message = 'verify-done replaying journal'
                 append = journal(resources, root, key, db, args.apply, existing=recovering)
-                args.blocked = preflight(db, fs, args)
-                if recovering:
-                    reconcile(db, fs, append, counts, diagnose, verify_done)
+                if verify_done:
+                    # Recovery's global stage walk would abort on the first missing
+                    # live path. Spot checks inspect only sampled DONE rows instead.
+                    if percent < 100:
+                        cover_done(db, root, manifest, seed)
+                    verify_completed(db, fs, args, counts, summary, progress)
                 else:
-                    perform(db, fs, args, append, native, counts)
-                    check(STOP.is_set() or sum(v for k, v in counts.items() if ':' in k) == manifest['ops'],
-                          'incomplete result census')
+                    args.blocked = preflight(db, fs, args)
+                    if recovering:
+                        reconcile(db, fs, append, counts, diagnose)
+                    else:
+                        perform(db, fs, args, append, native, counts)
+                        check(STOP.is_set() or sum(v for k, v in counts.items() if ':' in k) == manifest['ops'],
+                              'incomplete result census')
             status = 'FINISHED' if args.apply else 'DRY_RUN'
         finally:
             if STOP.is_set() and sys.exc_info()[0] in (None, KeyboardInterrupt):
@@ -1838,6 +2095,9 @@ def apply(args):
             receipt = dict(status=status, mode=args.mode, manifest=key, counts=counts, apply=args.apply,
                            allow_birthtime_to_mtime=args.allow_birthtime_to_mtime,
                            allow_live_micro=args.allow_live_micro, fat_batch=args.fat_batch)
+            if verify_done:
+                receipt.update(seed=seed, sample_percent=percent, verification=summary,
+                               bytes_hashed=sum(v['bytes_hashed'] for v in summary.values()))
             print(dump(receipt).decode(), end='', flush=True)
             if args.apply:
                 if out is None:
@@ -1894,9 +2154,18 @@ def main(argv=None):
     c.add_argument('--cachefile')
     action = c.add_mutually_exclusive_group()
     action.add_argument('--apply', action='store_true', help='record verified copies in the journal')
-    action.add_argument('--verify-done', action='store_true', help='read-only proof of DONE REWRITE rows only')
+    action.add_argument('--verify-done', action='store_true', help='read-only proof of DONE rows')
+    c.add_argument('--sample-percent', type=float, metavar='P', help='verify-done only: 0 < P <= 100 (default 100)')
+    c.add_argument('--seed', help='verify-done only: deterministic seed (default manifest SHA256)')
+    c.add_argument('--jobs', type=int, choices=range(1, 19), help='verify-done only: parallel proofs (default 1)')
     c.set_defaults(allow_live_micro=False, allow_birthtime_to_mtime=False, fat_batch=1)
     args = p.parse_args(argv)
+    if args.mode == 'reconcile':
+        if not args.verify_done and any(x is not None for x in (args.sample_percent, args.seed, args.jobs)):
+            c.error('--sample-percent, --seed and --jobs require --verify-done')
+        if args.sample_percent is not None and not 0 < args.sample_percent <= 100:
+            c.error('require 0 < --sample-percent <= 100')
+        args.jobs = args.jobs or 1
     try:
         if args.mode == 'plan':
             check(not args.micro_only or set(args.classes or ()) <= {'DIR_TOUCH', 'DNODE_TOUCH'},

@@ -136,7 +136,7 @@ Linux copy mode skips rewrites without [explicit consent to new birth times](doc
 | 64-bit Linux, OpenZFS 2.2.2 | File-backed lab pools, snapshot walk, placement and copy tests. | Copy gets a new birth time and requires explicit consent. |
 | Other OpenZFS 2.1 through 2.4 builds | Parser targets these output formats. | Not a live compatibility matrix. Test your exact `zdb`. The native `zfs rewrite` path has not been tested on a real pool. |
 
-On a large RAIDZ2 pool with a special vdev added later, one migration moved metadata for about 1.7 million small directories and 25,000 large ones without copying file contents. About 740,000 files (4.7 TB) were rewritten, and a later read-only check matched every rewritten file against its snapshot copy. These are observations from one pool, not a guarantee for yours.
+On a large RAIDZ2 pool with a special vdev added later, one migration moved metadata for about 1.7 million small directories and 25,000 large ones without copying file contents. About 740,000 files (4.7 TB) were rewritten. Each copy's contents and metadata were checked against the original before it replaced it, and a later read-only check against the snapshot passed for a sample of a few hundred rewritten files. These are observations from one pool, not a guarantee for yours.
 
 ## FAQ
 

@@ -333,6 +333,87 @@ class Core(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'oversize'):
                 self.parse(data)
 
+    def truncated(self, encrypted=False, levels=2):
+        # Replace one fixture object. A 256 MiB file was truncated to 28 MiB
+        # after the original blocks reached disk. Keep the whole L1 fanout.
+        start = self.capture.index(b'       128    2  32768')
+        end = self.capture.index(b'    Object  lvl', start)
+        rows = [b'128 %d 32768 1048576 28750336 512 29360128 100.00 ZFS plain file' % levels,
+                b'    192   bonus  System attributes', b'\tdnode flags: USED_BYTES SPILL_BLKPTR',
+                b'\tdnode maxblkid: 27']
+        if encrypted:
+            rows.extend([b'\t\t(bonus encrypted)', b'\t\t(object encrypted)'])
+        rows.append(b'Indirect blocks:')
+        for level in reversed(range(1, levels)):
+            rows.append(b'0 L%d DVA[0]=<1:1000:200> [L%d ZFS plain file] '
+                        b'size=8000L/200P birth=10L/10P fill=28' % (level, level))
+        framing = b'salt=ab iv=cd:ef ' if encrypted else b''
+        for i in range(28):
+            size = b'6d000' if i == 27 else b'100000'
+            rows.append(b'%x L0 DVA[0]=<0:%x:%s> %s[L0 ZFS plain file] zstd '
+                        b'size=100000L/%sP birth=10L/10P fill=1' %
+                        (i << 20, (i + 1) << 20, size, framing, size))
+        rows.extend(b'%x L0 HOLE [L0 ZFS plain file] size=100000L birth=12L' % (i << 20)
+                    for i in range(28, 256))
+        if levels == 3:
+            rows.append(b'10000000 L1 HOLE [L1 ZFS plain file] size=8000L birth=12L')
+        rows.extend([b'', b'\t\tsegment [0000000000000000, 0000000001c00000) size 29360128', b'', b''])
+        return self.capture[:start] + b'\n'.join(rows) + self.capture[end:]
+
+    def test_truncated_hole_birth(self):
+        baseline, _ = self.parse(self.capture)
+        for encrypted, levels in ((False, 2), (True, 2), (True, 3)):
+            with self.subTest(encrypted=encrypted, levels=levels):
+                blocks, objects = self.parse(self.truncated(encrypted, levels))
+                obj = objects[128]
+                self.assertEqual(blocks, baseline)
+                self.assertEqual((obj.lsize, obj.spill), (29360128, True))
+                self.assertEqual((obj.l0, obj.indirect, obj.extras), ({0: 28}, {1: levels - 1}, {}))
+
+    def test_invalid_hole_tail(self):
+        data = self.truncated(levels=3)
+        for old, new in [(b'1c00000 L0 HOLE', b'1c00001 L0 HOLE'),
+                         (b'1d00000 L0 HOLE', b'1c00000 L0 HOLE'),
+                         (b'1d00000 L0 HOLE', b'1b00000 L0 HOLE'),
+                         (b'ff00000 L0 HOLE', b'10000000 L0 HOLE'),
+                         (b'10000000 L1 HOLE', b'10000001 L1 HOLE'),
+                         (b'10000000 L1 HOLE', b'1000000000 L1 HOLE'),
+                         (b'10000000 L1 HOLE [L1', b'10000000 L3 HOLE [L3'),
+                         (b'L0 HOLE [L0', b'L0 HOLE [L1'),
+                         (b'L0 HOLE [L0', b'L0 HOLE DVA[0]=<0:200:200> [L0'),
+                         (b'L0 HOLE', b'L0 EMBEDDED'),
+                         (b'L0 HOLE', b'L0 DVA[0]=<0:200:200>'),
+                         (b'maxblkid: 27', b'maxblkid: 28'),
+                         (b'fill=28', b'fill=29')]:
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.parse(data.replace(old, new, 1))
+        # A zero-fill DVA would otherwise reconcile even beyond lsize.
+        with self.assertRaisesRegex(ValueError, 'bad block level/offset'):
+            self.parse(data.replace(b'L1 HOLE [L1 ZFS plain file] size=8000L birth=12L',
+                                    b'L1 DVA[0]=<1:1000:200> [L1 ZFS plain file] '
+                                    b'size=8000L/200P birth=10L/10P fill=0'))
+        # A top-level SA hole cannot claim a second dnode pointer, even
+        # without a spill and with enough room for two physical pointers.
+        root = self.truncated().replace(b'ff00000 L0 HOLE [L0', b'10000000 L1 HOLE [L1')
+        root = root.replace(b'USED_BYTES SPILL_BLKPTR', b'USED_BYTES')
+        with self.assertRaises(ValueError):
+            self.parse(root)
+        self.parse(root.replace(b'192   bonus  System attributes', b'192   bonus  ZFS znode'))
+
+    def test_direct_hole_after_fast_l0(self):
+        # Object 36 has no bonus, so all three direct pointer slots fit.
+        row = b'4000 L0 DVA[0]=<1:4001e00:e00> [L0 SA attr layouts] size=4000L/e00P birth=7L/7P fill=1'
+        hole = b'8000 L0 HOLE [L0 SA attr layouts] size=4000L birth=12L'
+        start = self.capture.index(b'0 L0 1:4002c00:200')
+        end = self.capture.index(b'\n\n', start)
+        prefix = self.capture[:start] + row.replace(b'4000 ', b'0 ', 1) + b'\n' + row + b'\n'
+        _, objects = self.parse(prefix + hole + self.capture[end:])
+        self.assertEqual(objects[36].l0, {1: 2})
+        for bad in (hole.replace(b'8000', b'c000'), hole.replace(b'8000', b'4000'),
+                    row.replace(b'4000 ', b'8000 ', 1), hole.replace(b'HOLE', b'EMBEDDED')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'bad block level/offset'):
+                self.parse(prefix + bad + self.capture[end:])
+
     def test_fast_l0_edge_cases(self):
         # Verify FAST_L0_BLOCK rejects malformed fill / extra F= / bad offset / level mismatch.
         base = self.capture.splitlines(keepends=True)

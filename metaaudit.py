@@ -124,7 +124,7 @@ def vdevs(config, status):
 
 class Object:
     __slots__ = ('oid', 'kind', 'dnsize', 'lsize', 'spill', 'l0', 'indirect',
-                 'extras', 'gangs', 'root_id', 'zap_kind', 'spill_devs', 'spill_embedded', 'gen')
+                 'extras', 'gangs', 'root_id', 'zap_kind', 'spill_devs', 'spill_embedded', 'gen', 'nblkptr')
 
     def __init__(self, oid, kind, dnsize, lsize, spill=False, l0=None, indirect=None,
                  extras=None, gangs=0, root_id=0, zap_kind='-', spill_devs=(),
@@ -133,6 +133,7 @@ class Object:
         self.oid = oid
         self.kind = kind
         self.dnsize = dnsize
+        self.nblkptr = 3  # DN_MAX_NBLKPTR without a bonus
         self.lsize = lsize
         self.spill = spill
         self.l0 = {} if l0 is None else l0
@@ -162,6 +163,7 @@ FILL = re.compile(rb' (?:F|fill)=(\d+)(?=\s|$)')
 OBJ_COUNT = re.compile(rb', (\d+) objects?(?:,|$)')
 MAXBLKID_RE = re.compile(rb'\s*dnode maxblkid:\s+(\d+)\s*')
 ROOT_RE = re.compile(rb'\s*ROOT\s*=\s*(\d+)\s*')
+TAIL_HOLE = re.compile(rb'HOLE \[L(\d+) [^\[\]=]+\] size=[0-9a-fA-F]+L birth=\d+L\s*')
 EMBEDDED_SPILL = re.compile(
     rb'EMBEDDED \[L0 System attributes\] et=0 [\w-]+ size=[0-9a-f]+L/[0-9a-f]+P birth=\d+L\s*')
 HEX_BYTES = b'0123456789abcdefABCDEF'
@@ -263,9 +265,17 @@ class BlockTree:
                                      (self.obj.oid, parent, poff, remaining))
         spans = self.spans
         oid = self.obj.oid
-        if (level >= self.nlevels or offset % spans[level] or
-                offset <= self.previous[level] or offset >= self.obj.lsize):
+        if (not 0 <= level < self.nlevels or offset % spans[level] or
+                offset <= self.previous[level]):
             raise ValueError('bad block level/offset in object %d' % oid)
+        if offset >= self.obj.lsize:
+            # visit_indirect prints born holes after truncation, even above
+            # L0. They still occupy ordered slots under a real parent below.
+            match = TAIL_HOLE.fullmatch(payload)
+            roots = 1 if self.obj.spill else self.obj.nblkptr
+            if (not match or match[1] != LEVEL_BYTES[level] or
+                    offset >= roots * spans[-1] or offset >= 1 << 64):
+                raise ValueError('bad block level/offset in object %d' % oid)
         self.previous[level] = offset
         b0 = payload[0]
         hole = b0 == 72 and payload.startswith(b'HOLE ')
@@ -631,6 +641,17 @@ def parse_zdb(lines, target, put_block, classes=None, cancel=None):
                     phase = P_MAXBLKID
                     continue
                 s = line.lstrip()
+                if b'bonus' in s:
+                    # zdb omits dn_nblkptr. Mirror dnode_allocate: SA reserves
+                    # one pointer; otherwise fit 128-byte BPs after the 64-byte
+                    # core and bonus, capped at three even for large dnodes.
+                    bonus = s.split(None, 2)
+                    if obj is None or len(bonus) != 3 or bonus[1] != b'bonus' or not bonus[0].isdigit():
+                        raise ValueError('invalid dnode bonus row')
+                    if bonus[2].strip() == b'System attributes':
+                        obj.nblkptr = 1
+                    else:
+                        obj.nblkptr = min(3, (obj.dnsize - 64 - int(bonus[0])) // 128)
                 if s.startswith(b'dnode flags:'):
                     flags = set(s[12:].split())
                     if not (flags <= FLAGS):

@@ -1,0 +1,8 @@
+manifest <sha256> rewrite: copy
+Pending rewrite bytes: 1048576 estimated replication resend bytes: 1048576 old blocks can remain ~4 weeks in daily snapshots; run cap: 9223372036854775807
+tank/photos available 351127680 pending 1048576
+tank available 351127680 pending 1048576
+PRECHECK {"count":1,"dataset":"tank/photos","result":"DIR_TOUCH:WOULD_DO","top":"album"}
+PRECHECK {"count":1,"dataset":"tank/photos","result":"REWRITE:WOULD_DO","top":"album"}
+PRECHECK {"count":1,"dataset":"tank/photos","result":"SPILL_TOUCH:WOULD_DO","top":"album"}
+{"allow_birthtime_to_mtime":false,"allow_live_micro":false,"apply":false,"counts":{"DIR_TOUCH:WOULD_DO":1,"REWRITE:WOULD_DO":1,"SPILL_TOUCH:WOULD_DO":1,"rewrite_bytes":1048576},"fat_batch":1,"manifest":"<sha256>","mode":"apply","status":"DRY_RUN"}

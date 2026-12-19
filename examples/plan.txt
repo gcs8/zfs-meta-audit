@@ -1,0 +1,5 @@
+{"audit":{"objects.tsv":"<sha256>","summary.txt":"<sha256>","touchset.tsv":"<sha256>"},"classes":["DIR_TOUCH","SPILL_TOUCH","REWRITE"],"counts":{"DIR_TOUCH":1,"REWRITE":1,"SPILL_TOUCH":1},"dataset":null,"guids":{"tank/photos@before":"<snapshot-guid>"},"max_bytes":9223372036854775807,"max_ops":9223372036854775807,"micro_only":false,"omitted":{"excluded_or_outside_top":2},"ops":3,"rewrite_bytes":1048576,"sha256":"<sha256>","snapshots":["tank/photos@before"],"top":"album","version":1}
+manifest SHA256 <sha256>
+{"blocks":0,"oid":2,"op":"DIR_TOUCH","paths":["album"],"size":5,"snapshot":"tank/photos@before","zap":"micro"}
+{"blocks":0,"oid":4,"op":"REWRITE","paths":["album/image.raw"],"size":1048576,"snapshot":"tank/photos@before","zap":"-"}
+{"blocks":0,"oid":5,"op":"SPILL_TOUCH","paths":["album/tags"],"size":3,"snapshot":"tank/photos@before","zap":"-"}

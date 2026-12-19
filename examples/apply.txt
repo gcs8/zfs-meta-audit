@@ -1,0 +1,5 @@
+manifest <sha256> rewrite: copy
+Pending rewrite bytes: 1048576 estimated replication resend bytes: 1048576 old blocks can remain ~4 weeks in daily snapshots; run cap: 9223372036854775807
+tank/photos available 351106816 pending 1048576
+tank available 351106816 pending 1048576
+{"allow_birthtime_to_mtime":false,"allow_live_micro":false,"apply":true,"counts":{"DIR_TOUCH:DONE":1,"REWRITE:DONE":1,"SPILL_TOUCH:DONE":1,"rewrite_bytes":1048576},"fat_batch":1,"manifest":"<sha256>","mode":"apply","status":"FINISHED"}

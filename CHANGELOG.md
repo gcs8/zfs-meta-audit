@@ -4,10 +4,10 @@
 
 Initial source package.
 
-* Update the one-pool results with the directory-only pass over large media datasets and the sampled `--verify-done` check.
+* Run public CI on `ubuntu-24.04` so Python 3.9 stays available.
 * Extend read-only `reconcile --verify-done` to completed touches and add repeatable per-class sampling, bounded parallel checks and field-level change reports.
 * Accept `zdb` hole pointers left past the logical size after truncation without counting them as allocated blocks.
-* Update the one-pool results to about 26,500 large directories moved and report the follow-up audit.
+* Update the one-pool results: about 30,800 large directories moved, the follow-up audit, a directory-only pass over large media datasets and a sampled `--verify-done` check.
 * Explain when to re-audit after file rewrites before planning fat ZAP work.
 * Compare cold and warm audit times for scheduling.
 * Allow extra imported pools by exact name with `LAB_ALLOW_POOLS` in both disposable VM labs.

@@ -148,7 +148,7 @@ A fresh audit two days later found no files left needing a rewrite. Two datasets
 
 The large media datasets got directories only: about 25,400 touched, 4,300 of them large, in under 30 minutes. Their file rewrites (about 52 TB) were skipped on purpose. A big media file's leftover RAIDZ metadata costs roughly one extra seek when it is opened, which didn't justify a full copy plus the replication resend. Directories hidden under child-dataset mount points were skipped as changed, as designed.
 
-Before the last media pass, a read-only `reconcile --verify-done` run sampled 10% of every completed plan (100% of the two pilots). It rechecked about 173,700 directory touches and 74,500 rewritten files, hashing 747 GB on both sides, and found no mismatches or later changes.
+Before the last media pass, a read-only `reconcile --verify-done` run sampled 10% of every completed plan (100% of the two pilots). It rechecked about 173,700 directory touches and 74,500 rewritten files, hashing about 747 GB across both copies, and found no mismatches or later changes.
 
 These are observations from one pool, not a guarantee for yours.
 

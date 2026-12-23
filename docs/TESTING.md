@@ -19,7 +19,7 @@ For one suite use `python3 -IB test_metaaudit.py` or `python3 -IB test_metafix.p
 
 [CI](../.github/workflows/ci.yml) compiles the scripts and runs discovery and both version checks on Python 3.9 and 3.12. The lint job runs `shellcheck lab_metaaudit.sh lab_metafix.sh`. No privileged pool tests run in CI.
 
-Private jobs need a runner matching the workflow label, ShellCheck on `PATH` and an image where `setup-python` can provision **both** versions with SQLite. Confirm 3.9 availability on that image before relying on CI. Public jobs use `ubuntu-latest`.
+Private jobs need a runner matching the workflow label, ShellCheck on `PATH` and an image where `setup-python` can provision **both** versions with SQLite. Confirm 3.9 availability on that image before relying on CI. Public jobs use `ubuntu-24.04`, the newest hosted image where `setup-python` still provides Python 3.9.
 
 ## Disposable lab VM only
 

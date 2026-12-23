@@ -50,7 +50,10 @@ Substitute your dataset, mountpoints and top-level directory. Run one command at
 zpool status tank
 zpool list -v tank
 zfs get atime,xattr,acltype,available tank/photos
+zpool get cachefile tank
 ```
+
+The audit works with any of these values. The fixer needs `atime=off`, `xattr=sa` and, on TrueNAS CORE, `acltype=nfsv4`. If `cachefile` is not the default (TrueNAS CORE uses `/data/zfs/zpool.cache`), add `--cachefile` with that path to `metaaudit.py` and to every `metafix.py apply` and `reconcile` command.
 
 Create a private sibling filesystem once, or use an existing one. Verify the actual mountpoint before `chmod`. Check ownership and inherited ACLs for root-only access. Don't use a share or a subdirectory of `tank/photos`.
 
@@ -66,6 +69,7 @@ Take and hold a snapshot. Keep the hold through verification and any recovery. T
 zfs snapshot tank/photos@before
 zfs hold meta-audit tank/photos@before
 zfs holds tank/photos@before
+zpool sync tank
 python3 -IB metaaudit.py tank tank/photos --snapshot before --jobs 1 --out /mnt/tank/evidence/before
 tail -n 1 /mnt/tank/evidence/before/summary.txt
 printf 'scope   top          objects dnodes   ZAP  fat spill files bytes\n'
@@ -73,7 +77,9 @@ awk -F '\t' '$2=="dataset" || $2=="top" {printf "%-7s %-12s %7s %6s %5s %4s %5s 
   /mnt/tank/evidence/before/summary.txt
 ```
 
-Require `COMPLETE` on the last line. Read the `dataset` totals first. `bytes` is `rewrite_bytes`, the logical size of candidate files. Pick a small top-level directory from the `top` rows. [Column guide](docs/AUDIT.md#reading-summarytxt) · [Lab report](examples/README.md)
+Require `COMPLETE` on the last line. Read the `dataset` totals first. `bytes` is `rewrite_bytes`, the logical size of candidate files. Pick a small top-level directory from the `top` rows.
+
+In short: `dnodes` counts distinct object-record (dnode) blocks still on RAIDZ, `ZAP` counts directory index blocks on RAIDZ, `fat` counts multi-block directories and `spill` counts objects with an overflow attribute block. The fixer's operations are `DIR_TOUCH` (add and remove a temporary entry so a directory index is reallocated), `DNODE_TOUCH` (opt-in timestamp touch to move a shared object-record block), `SPILL_TOUCH` (rewrite an existing attribute so its overflow block is reallocated) and `REWRITE` (replace a file so its indirect blocks are reallocated). [How it works](docs/CONCEPTS.md) · [Column guide](docs/AUDIT.md#reading-summarytxt) · [Lab report](examples/README.md)
 
 **2. Plan a capped pilot.** Start with at most ten small, single-block directory candidates under `album` and zero rewrite bytes.
 
@@ -104,16 +110,17 @@ python3 -IB metafix.py apply /mnt/tank/evidence/pilot --expect-sha256 REVIEWED_D
 
 ```sh
 zfs snapshot tank/photos@after
+zfs hold meta-audit tank/photos@after
+zpool sync tank
 python3 -IB metaaudit.py tank tank/photos --snapshot after --jobs 1 --out /mnt/tank/evidence/after
 tail -n 1 /mnt/tank/evidence/after/summary.txt
 ```
 
-Require `COMPLETE`, then repeat the `awk` command on `after/summary.txt`. Compare the same top and totals. Check names, dates, pool health and replication. Release the hold with `zfs release meta-audit tank/photos@before` only when you no longer need [recovery from the snapshot](docs/SAFETY.md#recover-from-the-held-snapshot).
+Require `COMPLETE`, then repeat the `awk` command on `after/summary.txt`. Compare the same top and totals. Check names, dates, pool health and replication. Release the holds with `zfs release meta-audit tank/photos@before` (and `@after`) only when you no longer need [recovery from the snapshot](docs/SAFETY.md#recover-from-the-held-snapshot).
 
-**Next: a byte-limited rewrite pilot.** For a first rewrite, review [copy and native rewrite risks](docs/SAFETY.md#file-replacement). Hold `after` and plan up to 1 GiB. Replace `NEW_DIGEST` with the newly reviewed manifest SHA256. Keep the same byte cap on both precheck and any write.
+**Next: a byte-limited rewrite pilot.** For a first rewrite, review [copy and native rewrite risks](docs/SAFETY.md#file-replacement). `after` is already held. Plan up to 1 GiB. Replace `NEW_DIGEST` with the newly reviewed manifest SHA256. Keep the same byte cap on both precheck and any write.
 
 ```sh
-zfs hold meta-audit tank/photos@after
 python3 -IB metafix.py plan /mnt/tank/evidence/after --top album --class REWRITE --max-ops 10 --max-bytes 1073741824 --out /mnt/tank/evidence/files
 less /mnt/tank/evidence/files/ops.jsonl
 ```
@@ -126,7 +133,7 @@ python3 -IB metafix.py apply /mnt/tank/evidence/files --expect-sha256 NEW_DIGEST
 
 The first output line names the rewrite path. If it says `rewrite: zfs`, stop: that native path has not been tested on a real pool.
 
-Linux copy mode skips rewrites without [explicit consent to new birth times](docs/SAFETY.md#times-and-flags). See [rollout](docs/FIX.md#suggested-rollout) for larger directories, overflow attribute blocks (`SPILL_TOUCH`) and file rewrites.
+Linux copy mode skips rewrites unless you add `--allow-linux-new-birthtime` to accept new creation times ([details](docs/SAFETY.md#times-and-flags)). Files copied that way can't pass `reconcile` or `--verify-done`. Before adding `--quiesced --apply`, check [local snapshot and replication headroom](docs/FIX.md#space-snapshots-and-replication) for the capped bytes. See [rollout](docs/FIX.md#suggested-rollout) for larger directories, overflow attribute blocks (`SPILL_TOUCH`) and file rewrites.
 
 ## Tested on
 
@@ -136,7 +143,7 @@ Linux copy mode skips rewrites without [explicit consent to new birth times](doc
 | 64-bit Linux, OpenZFS 2.2.2 | File-backed lab pools, snapshot walk, placement and copy tests. | Copy gets a new birth time and requires explicit consent. |
 | Other OpenZFS 2.1 through 2.4 builds | Parser targets these output formats. | Not a live compatibility matrix. Test your exact `zdb`. The native `zfs rewrite` path has not been tested on a real pool. |
 
-On a TrueNAS CORE 13 (OpenZFS 2.1.14) pool of seven 6-wide RAIDZ2 groups, about 320 TB allocated, a three-way SSD special mirror was added three months after the pool was created. In December 2026, the tools:
+On a TrueNAS CORE 13 (OpenZFS 2.1.14) pool of seven 6-wide RAIDZ2 groups, about 320 TB allocated, a three-way SSD special mirror was added three months after the pool was created. In December 2026, across the first passes (the media pass below is separate), the tools:
 
 - touched about 1.7 million small directories (roughly 850,000 in 30 minutes with SMB still serving)
 - moved about 30,800 large directories, at about 2.4 per second with `--fat-batch 8`
@@ -148,7 +155,7 @@ A fresh audit two days later found no files left needing a rewrite. Two datasets
 
 The large media datasets got directories only: about 25,400 touched, 4,300 of them large, in under 30 minutes. Their file rewrites (about 52 TB) were skipped on purpose. A big media file's leftover RAIDZ metadata costs roughly one extra seek when it is opened, which didn't justify a full copy plus the replication resend. Directories hidden under child-dataset mount points were skipped as changed, as designed.
 
-Before the last media pass, a read-only `reconcile --verify-done` run sampled 10% of every completed plan (100% of the two pilots). It rechecked about 173,700 directory touches and 74,500 rewritten files, hashing about 747 GB across both copies, and found no mismatches or later changes.
+Before the last media pass, a read-only `reconcile --verify-done` run sampled 10% of every completed plan (100% of the two pilots). It rechecked about 173,700 directory touches and 74,500 rewritten files, hashing about 747 GB across both copies (the sample is by operation, not bytes), and found no mismatches or later changes.
 
 These are observations from one pool, not a guarantee for yours.
 

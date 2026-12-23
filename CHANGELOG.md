@@ -4,6 +4,7 @@
 
 Initial source package.
 
+* Update the one-pool results with the directory-only pass over large media datasets and the sampled `--verify-done` check.
 * Extend read-only `reconcile --verify-done` to completed touches and add repeatable per-class sampling, bounded parallel checks and field-level change reports.
 * Accept `zdb` hole pointers left past the logical size after truncation without counting them as allocated blocks.
 * Update the one-pool results to about 26,500 large directories moved and report the follow-up audit.

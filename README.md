@@ -139,12 +139,16 @@ Linux copy mode skips rewrites without [explicit consent to new birth times](doc
 On a TrueNAS CORE 13 (OpenZFS 2.1.14) pool of seven 6-wide RAIDZ2 groups, about 320 TB allocated, a three-way SSD special mirror was added three months after the pool was created. In December 2026, the tools:
 
 - touched about 1.7 million small directories (roughly 850,000 in 30 minutes with SMB still serving)
-- moved about 26,500 large directories, at about 2.4 per second with `--fat-batch 8`
+- moved about 30,800 large directories, at about 2.4 per second with `--fat-batch 8`
 - rewrote about 740,000 files (4.7 TB) at about 65 MB/s with four workers. Eight workers were no faster.
 
-In those datasets, metadata on the HDDs dropped from about 58 GiB to under 1 GiB. Each copy was checked against the original before it replaced it, and a read-only snapshot check passed for a sample of a few hundred files. One concurrency bug turned up in production: FreeBSD's ACL-to-text name lookups race across threads. The run stopped safely, and the bug was fixed before it continued.
+In the datasets that got file rewrites, metadata on the HDDs dropped from about 58 GiB to under 1 GiB. Each copy was checked against the original before it replaced it. One concurrency bug turned up in production: FreeBSD's ACL-to-text name lookups race across threads. The run stopped safely, and the bug was fixed before it continued.
 
 A fresh audit two days later found no files left needing a rewrite. Two datasets had no directory blocks left on RAIDZ. In the photo datasets, 1,625 large directories still had blocks on RAIDZ because a file rewrite updates only the ZAP leaf where the renamed entry lands. A final large-directory pass moved those directories in about 11 minutes and verified each one live with `zdb`. Four mount-point directories remain on RAIDZ because child datasets hide them from the tools.
+
+The large media datasets got directories only: about 25,400 touched, 4,300 of them large, in under 30 minutes. Their file rewrites (about 52 TB) were skipped on purpose. A big media file's leftover RAIDZ metadata costs roughly one extra seek when it is opened, which didn't justify a full copy plus the replication resend. Directories hidden under child-dataset mount points were skipped as changed, as designed.
+
+Before the last media pass, a read-only `reconcile --verify-done` run sampled 10% of every completed plan (100% of the two pilots). It rechecked about 173,700 directory touches and 74,500 rewritten files, hashing 747 GB on both sides, and found no mismatches or later changes.
 
 These are observations from one pool, not a guarantee for yours.
 

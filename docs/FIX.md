@@ -2,7 +2,7 @@
 
 [Quick start](../README.md#quick-start) · [Safety](SAFETY.md) · [Audit fields](AUDIT.md) · [Worked example](../examples/README.md)
 
-`plan` reads the audit and writes a new plan. `apply` checks the plan without changing the target unless you add `--apply`. `reconcile` checks evidence for a published copy. It never repairs the live filesystem.
+`plan` reads the audit and writes a new plan. `apply` checks the plan without changing the target unless you add `--apply`. `reconcile` checks evidence for an unresolved published copy, or with `--verify-done` spot-checks completed operations. It never repairs the live filesystem. Every `reconcile` run needs `--expect-sha256`, including dry runs.
 
 ## Choose a maintenance window
 
@@ -31,7 +31,7 @@ On CORE, drain SMB clients and check connections and locks with `smbstatus`. Sto
 
 * Touches allocate metadata, usually on special. Check `zpool list -v tank`. A rewrite byte cap doesn't limit metadata allocation.
 * Suppose you replace 1 GiB of dense, uncompressed data with a similar copy. Budget roughly 1 GiB extra **plus** metadata, redundancy and headroom. If a daily snapshot references the original for 30 days, that cost can last 30 days or longer with holds or clones. Compression, holes and sharing change the result.
-* Budget for about another 1 GiB of payload on the next incremental send in this example. Even native rewrites can appear as changed data: the fixer doesn't request `-P`. Size each batch for available local and remote space and the replication link. Check the backlog before continuing.
+* Budget for about another 1 GiB of payload on the next incremental send in this example. Even native rewrites can appear as changed data: the fixer doesn't pass `zfs rewrite -P`, which would keep the original physical birth time. Size each batch for available local and remote space and the replication link. Check the backlog before continuing.
 
 ## Plan
 
@@ -137,7 +137,7 @@ Check status immediately. Never pipe a live apply. Use a fresh private log outsi
 3. In an exclusive window, use `--class DIR_TOUCH` without `--micro-only` for remaining directories. This includes any remaining micro directories. Start fat sampling with a small `--max-ops` and `--fat-batch 1`.
 4. Leave expensive files for last. Plan `--class REWRITE` with a small byte budget. Check the selected engine and birth-time policy. Keep writers stopped while verifying each batch.
 
-If you run file rewrites before tackling large (fat ZAP) directories, audit a fresh snapshot before planning the directory pass. Rewrites fixed about 37% of the large directories in [one run](../README.md#tested-on) as a side effect. Planning from the old audit just gives `CHANGED` skips for those directories.
+If you run file rewrites before tackling large (fat ZAP) directories, audit a fresh snapshot before planning the directory pass. In one production run, file rewrites fixed roughly a third of the large directories as a side effect. Planning from the old audit just gives `CHANGED` skips for those directories.
 
 For example, after setting `plan` to a **new** path, a bounded rewrite plan is:
 
@@ -159,7 +159,7 @@ Measure touches per second and rewrite bytes per second on a small batch. Increa
 
 ### Live SMB
 
-Passing **both `--quiesced` and `--allow-live-micro` enables live mode**. The fixer accepts both without warning and skips directory flag restoration.
+`--allow-live-micro` enables live mode. If you pass it together with `--quiesced`, live mode still applies, without a warning, and directory flag restoration is skipped.
 
 Use `--allow-live-micro` on **both** the precheck and write command only if you accept that a racing client's mtime can be rolled back. The entire plan must contain only micro `DIR_TOUCH` and/or `DNODE_TOUCH`. A dnode representative can itself be a file or fat directory because this operation does not sample the index. An active share can see temporary entries and change notifications. `RACED` can leave a changed timestamp. For accurate times, stop the writers instead.
 
@@ -212,10 +212,11 @@ This writes plan evidence only. It does not rename, relink, copy or restore time
 
 Stop writers. Use the original plan, its trusted manifest digest and the reviewed pair of scripts. The original snapshot must still exist with the same GUID. The tool does not test for a hold, create one or release one. Keep holds through recovery and verification to prevent expiry. An already released hold does not prevent a later spot check.
 
-```csh
-python3 -I -B metafix.py reconcile "$plan" --expect-sha256 "$digest" --verify-done --sample-percent 10 --jobs 4
-echo $status
+```sh
+python3 -IB metafix.py reconcile "$plan" --expect-sha256 "$digest" --verify-done --sample-percent 10 --jobs 4
 ```
+
+Check the exit status: `echo $?` in `sh` or `zsh`, `echo $status` in `csh`.
 
 Only final journal `DONE` rows participate. Pending, skipped and `RECONCILED_DONE` rows are outside this check. Omit `--sample-percent` for 100%. An operation qualifies when the SHA256 of the canonical JSON line `[seed, class, 1-based op number]` falls below the requested percentage of the hash range. This samples operations, not bytes or individual hardlink names. If no `DONE` row qualifies in a class, the tool adds its lowest-hash `DONE` row (lowest op number breaks ties). It rereads and rechecks the plan digest before using these additional rows. Reuse the printed seed (default: manifest SHA256) with `--seed STRING` to repeat a sample, or change it for another sample. `--jobs` accepts 1 through 18, default 1. These options require `--verify-done`, which refuses `--apply`.
 

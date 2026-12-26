@@ -19,7 +19,7 @@ For one suite use `python3 -IB test_metaaudit.py` or `python3 -IB test_metafix.p
 
 [CI](../.github/workflows/ci.yml) compiles the scripts and runs discovery and both version checks on Python 3.9 and 3.12. The lint job runs `shellcheck lab_metaaudit.sh lab_metafix.sh`. No privileged pool tests run in CI.
 
-Private jobs need a runner matching the workflow label, ShellCheck on `PATH` and an image where `setup-python` can provision **both** versions with SQLite. Confirm 3.9 availability on that image before relying on CI. Public jobs use `ubuntu-latest`.
+CI runs on GitHub-hosted `ubuntu-24.04`, the newest image where `setup-python` still provides Python 3.9. To run the workflow on your own runner, make sure ShellCheck is on `PATH` and `setup-python` can provide both versions with SQLite.
 
 ## Disposable lab VM only
 
@@ -27,7 +27,7 @@ Private jobs need a runner matching the workflow label, ShellCheck on `PATH` and
 
 Use matching ZFS kernel and userspace tools including `zdb`, Python, SQLite, `openssl`, `truncate`, gzip and the system ACL and attribute utilities. The copy tests assume a version without native `zfs rewrite`. Allow substantially more than the 2 GiB free-space guard. Each script creates seven sparse 256 MiB backing files, a private pool cache, test mounts and evidence below the run directory. Check that `realpath` and `df -P` show the expected backing mount.
 
-Stage both tools, tests, fixtures and lab scripts in a private root-owned directory on each VM. Inspect the scripts first. Run locally as root. Confirm the VM identity against inventory, then **create the marker once on that VM**, substituting its exact hostname in place of `EXPECTED_VM_NAME`:
+Stage both tools, tests, fixtures and lab scripts in a private root-owned directory on each VM. Inspect the scripts first. Run locally as root. Double-check that you are logged in to the disposable VM, then **create the marker once on that VM**, substituting its exact hostname in place of `EXPECTED_VM_NAME`:
 
 ```sh
 printf 'zfs-meta-audit-lab EXPECTED_VM_NAME\n' > /etc/zfs-meta-audit-lab

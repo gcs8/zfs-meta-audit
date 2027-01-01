@@ -459,9 +459,15 @@ def parse_zdb(lines, target, put_block, classes=None, cancel=None):
                             i += 1
                             phase = P_BLOCKS
                             break
-                        if len(line) > 2 and line[0] == 9 and line[1] == 9:
-                            b2 = line[2]
-                            if b2 > 32 and b2 != 68 and b2 != 79 and b2 != 100:
+                        if len(line) > 1 and line[0] == 9:
+                            b1 = line[1]
+                            if b1 == 9:
+                                if len(line) > 2:
+                                    b2 = line[2]
+                                    if b2 > 32 and b2 != 68 and b2 != 79 and b2 != 100:
+                                        i += 1
+                                        continue
+                            elif b1 > 32 and b1 != 68 and b1 != 79 and b1 != 100 and b1 != 103:
                                 i += 1
                                 continue
                         if not line:
@@ -555,6 +561,39 @@ def parse_zdb(lines, target, put_block, classes=None, cancel=None):
                         i -= 1
                         break
                     continue
+                stack = tree.stack
+                if obj.oid > 0 and stack and stack[-1][0] == 1:
+                    parent = stack[-1]
+                    p_off = parent[1]
+                    p_end = p_off + tree.spans[1]
+                    lsize = obj.lsize
+                    if p_end > lsize:
+                        p_end = lsize
+                    prev0 = tree.previous[0]
+                    rem = parent[2]
+                    lfill = tree.leaf_fill
+                    l0 = obj.l0
+                    while i < n:
+                        line = batch[i]
+                        fm = _fast_l0(line)
+                        if not fm:
+                            break
+                        off = int(fm[1], 16)
+                        if off % dblk or off <= prev0 or off < p_off or off >= p_end:
+                            break
+                        prev0 = off
+                        rem -= 1
+                        lfill += 1
+                        dev = int(fm[2])
+                        l0[dev] = l0.get(dev, 0) + 1
+                        if b' gang ' in line:
+                            obj.gangs += 1
+                        i += 1
+                    tree.previous[0] = prev0
+                    parent[2] = rem
+                    tree.leaf_fill = lfill
+                    if i >= n:
+                        continue
                 line = batch[i]
                 i += 1
                 parts = line.split(None, 2)

@@ -1306,8 +1306,9 @@ def scan_directory(fs, rel):
     found = False
     with descend(fs.live, rel, fs.dev) as parent, os.scandir(parent) as entries:
         for e in entries:
-            if os.fsencode(e.name).lower().startswith(PREFIX):
-                print('STRAY', fs.ds, repr(rel), repr(e.name), file=sys.stderr, flush=True)
+            ename = e.name
+            if ename.startswith('.') and os.fsencode(ename).lower().startswith(PREFIX):
+                print('STRAY', fs.ds, repr(rel), repr(ename), file=sys.stderr, flush=True)
                 found = True
     return found
 
@@ -1916,19 +1917,24 @@ def name_parent(root, raw, dev, live, spot):
         if raw == b'.':
             yield parent, raw
             return
+        last_i = len(parts) - 1
         for i, part in enumerate(parts):
             error = ChangedSince if live and spot else Mismatch
             verify('parent mount', error=error, dev=(dev, os.fstat(parent).st_dev))
-            last = i == len(parts)-1
+            last = i == last_i
+            check_stray = live and last
+            want = os.fsdecode(part)
             found = False
             with os.scandir(parent) as entries:
                 for entry in entries:
-                    name = os.fsencode(entry.name)
-                    if live and last and name.lower().startswith(PREFIX):
-                        raise Mismatch('stray stage', {'stage':(None, name)})
-                    if name == part:
+                    ename = entry.name
+                    if check_stray and ename.startswith('.'):
+                        bname = os.fsencode(ename)
+                        if bname.lower().startswith(PREFIX):
+                            raise Mismatch('stray stage', {'stage':(None, bname)})
+                    if ename == want:
                         found = True
-                        if not (live and last):
+                        if not check_stray:
                             break
             if not found:
                 raise error('missing exact name', {'path':(raw, None)})
@@ -1937,7 +1943,7 @@ def name_parent(root, raw, dev, live, spot):
         yield parent, parts[-1]
 
 
-def proof_names(root, names, dev, op, live, pinned_stat=None, spot=False):
+def proof_names(root, names, dev, op, live, pinned_stat=None, spot=False, open_stack=None, fd_out=None):
     first = pinned_stat
     changed = None
     for raw in names:
@@ -1953,6 +1959,8 @@ def proof_names(root, names, dev, op, live, pinned_stat=None, spot=False):
                        dev=(dev, st.st_dev), ino=(expected, st.st_ino),
                        regular=(True, stat.S_ISREG(st.st_mode)), nlink=(len(names), st.st_nlink),
                        size=(op['size'], st.st_size), **stat_pairs(first, st, 'mtime_ns ctime_ns'))
+                if open_stack is not None:
+                    fd_out.append(open_stack.enter_context(opened(parent, leaf, READ | getattr(os, 'O_NOATIME', 0))))
         except ChangedSince as exc:
             # A later link's parent may still contain a stray stage.
             changed = changed or exc
@@ -1982,9 +1990,14 @@ def prove_file(op, fs, meter):
         pinned = []
         evidence = []
         for root, dev, live in sides:
-            st = proof_names(root, names, dev, op, live, spot=spot)
-            with exact_parent(root, names[0], dev, live, spot) as (parent, leaf):
-                fd = stack.enter_context(opened(parent, leaf, READ | getattr(os, 'O_NOATIME', 0)))
+            if len(names) == 1:
+                fd_box = []
+                st = proof_names(root, names, dev, op, live, spot=spot, open_stack=stack, fd_out=fd_box)
+                fd = fd_box[0]
+            else:
+                st = proof_names(root, names, dev, op, live, spot=spot)
+                with exact_parent(root, names[0], dev, live, spot) as (parent, leaf):
+                    fd = stack.enter_context(opened(parent, leaf, READ | getattr(os, 'O_NOATIME', 0)))
             verify('file changed on open', **stat_pairs(st, os.fstat(fd), 'dev ino size mtime_ns ctime_ns nlink'))
             safe_flags(st)
             safe_linux(fd)
@@ -2021,12 +2034,12 @@ def prove_parents(op, fs):
 def entry_type(entry):
     # Use d_type where available, falling back to lstat for special files
     # and DT_UNKNOWN. Never follow a child or compare child inode numbers.
-    if entry.is_symlink():
-        return stat.S_IFLNK
-    if entry.is_dir(follow_symlinks=False):
-        return stat.S_IFDIR
     if entry.is_file(follow_symlinks=False):
         return stat.S_IFREG
+    if entry.is_dir(follow_symlinks=False):
+        return stat.S_IFDIR
+    if entry.is_symlink():
+        return stat.S_IFLNK
     return stat.S_IFMT(entry.stat(follow_symlinks=False).st_mode)
 
 
@@ -2038,7 +2051,7 @@ def entry_pairs(old, new):
             for entry in stream:
                 if STOP.is_set():
                     raise KeyboardInterrupt
-                name = os.fsencode(entry.name)
+                name = entry.name
                 if not mask or hash(name) & mask == bucket:
                     yield name, entry_type(entry)
 
@@ -2056,15 +2069,20 @@ def entry_pairs(old, new):
         before += len(expected)
         for name, kind in entries(new, mask, bucket):
             after += 1
-            if name.lower().startswith(PREFIX):
-                diffs.setdefault('stage', (None, name))
+            if name.startswith('.'):
+                bname = os.fsencode(name)
+                if bname.lower().startswith(PREFIX):
+                    diffs.setdefault('stage', (None, bname))
             prior = expected.pop(name, None)
             if prior is None:
-                diffs.setdefault('entry_name', (None, name))
+                if 'entry_name' not in diffs:
+                    diffs['entry_name'] = (None, os.fsencode(name))
             elif prior != kind:
-                diffs.setdefault('d_type', ((name, prior), (name, kind)))
-        if expected:
-            diffs.setdefault('entry_name', (next(iter(expected)), None))
+                if 'd_type' not in diffs:
+                    bname = os.fsencode(name)
+                    diffs['d_type'] = ((bname, prior), (bname, kind))
+        if expected and 'entry_name' not in diffs:
+            diffs['entry_name'] = (os.fsencode(next(iter(expected))), None)
     return dict(diffs, entry_count=(before, after))
 
 

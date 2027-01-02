@@ -141,10 +141,18 @@ def stable(expected, actual):
 
 
 _DUMP_ENCODE = json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False).encode
+_JSON_DECODE = json.JSONDecoder().decode
 
 
 def dump(data):
     return (_DUMP_ENCODE(data) + '\n').encode('ascii')
+
+
+def _loads_canonical(raw):
+    try:
+        return _JSON_DECODE(raw.decode('ascii'))
+    except UnicodeDecodeError:
+        return json.loads(raw)
 
 
 def digest(data):
@@ -1395,6 +1403,10 @@ def load(root, args):
     return key, manifest
 
 
+_CLASS_INDEX = {c: i for i, c in enumerate(CLASSES)}
+_REWRITE_PHASE = _CLASS_INDEX['REWRITE']
+
+
 def spool(db, root, manifest, live_micro=False, select=None):
     # Work from a private copy of precisely the hashed bytes, not a second
     # open of the operator's potentially shared plan. No external sorts.
@@ -1408,33 +1420,60 @@ def spool(db, root, manifest, live_micro=False, select=None):
     h = hashlib.sha256()
     total = n = 0
     last_dnode = {}
+    targets = set(manifest['snapshots'])
+    cur = db.cursor()
+    batch = []
+    insert_sql = 'INSERT INTO jobs VALUES(?,?,?,?,?,NULL,?,?)'
     with regular(root, 'ops.jsonl') as f:
         for n, raw in enumerate(lines(f, h), 1):
             if STOP.is_set():
                 raise KeyboardInterrupt
-            op = json.loads(raw)
-            check(dump(op) == raw, 'noncanonical op')
-            validate(op, manifest['snapshots'])
-            if op['op'] == 'DNODE_TOUCH':
-                block = op['oid'] >> 5
-                check(block > last_dnode.get(op['snapshot'], -1), 'duplicate or unordered DNODE_TOUCH')
-                last_dnode[op['snapshot']] = block
-            check(not live_micro or live_allowed(op),
-                  '--allow-live-micro requires exclusively micro DIR_TOUCH and/or DNODE_TOUCH')
-            phase = CLASSES.index(op['op'])
-            cost = op['size'] if op['op'] == 'REWRITE' else 0
-            if select is not None and not select(op['op'], n):
-                raw = None  # Retain identity + journal state, not unsampled paths.
-            db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,NULL,?,?)',
-                       (n, raw, phase, cost, op['snapshot'], op['oid'], op['zap'] == 'fat'))
-            counts[op['op']] += 1
+            op = _loads_canonical(raw)
+            if dump(op) != raw:
+                raise ValueError('noncanonical op')
+            validate(op, targets)
+            kind = op['op']
+            snap = op['snapshot']
+            oid = op['oid']
+            if kind == 'DNODE_TOUCH':
+                block = oid >> 5
+                check(block > last_dnode.get(snap, -1), 'duplicate or unordered DNODE_TOUCH')
+                last_dnode[snap] = block
+            if live_micro and not live_allowed(op):
+                raise ValueError('--allow-live-micro requires exclusively micro DIR_TOUCH and/or DNODE_TOUCH')
+            phase = _CLASS_INDEX[kind]
+            cost = op['size'] if kind == 'REWRITE' else 0
+            stored = raw if (select is None or select(kind, n)) else None
+            batch.append((n, stored, phase, cost, snap, oid, op['zap'] == 'fat'))
+            if len(batch) >= 4096:
+                cur.executemany(insert_sql, batch)
+                batch.clear()
+            counts[kind] += 1
             total += cost
+    if batch:
+        cur.executemany(insert_sql, batch)
+        batch.clear()
     check(h.hexdigest() == manifest['sha256'] and n == manifest['ops'] and
           dict(counts) == manifest['counts'] and total == manifest['rewrite_bytes'], 'plan mismatch')
     db.commit()
 
 
 COMPLETE = ('DONE', 'RECONCILED_DONE')
+_J_NONE, _J_BEGIN, _J_DONE, _J_ERROR, _J_RECONCILED, _J_SKIP, _J_OTHER = range(7)
+
+
+def _journal_code(res):
+    if res is None:
+        return _J_NONE
+    if res == 'BEGIN':
+        return _J_BEGIN
+    if res == 'DONE':
+        return _J_DONE
+    if res == 'ERROR':
+        return _J_ERROR
+    if res == 'RECONCILED_DONE':
+        return _J_RECONCILED
+    return _J_SKIP if res.startswith('SKIP:') else _J_OTHER
 
 
 def journal(stack, root, key, db, act, existing=False):
@@ -1451,21 +1490,72 @@ def journal(stack, root, key, db, act, existing=False):
     st = os.fstat(fd)
     check(st.st_uid == os.geteuid() and stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and
           not st.st_mode & 0o027 and st.st_dev == os.fstat(root).st_dev, 'unsafe journal')
-    with open(fd, 'rb', closefd=False) as f:
-        for raw in lines(f, hashlib.sha256()):
-            rec = json.loads(raw)
+    cur = db.cursor()
+    states = None
+    dense = False
+    max_id = 0
+    updates = {}
+    update_sql = 'UPDATE jobs SET result=? WHERE id=?'
+    with open(fd, 'rb', closefd=False, buffering=1 << 20) as f:
+        for raw in lines(f):
+            if states is None:
+                max_id, total_jobs = cur.execute('SELECT COALESCE(MAX(id), 0), COUNT(*) FROM jobs').fetchone()
+                dense = 0 <= max_id <= total_jobs * 2 + 1024
+                if dense:
+                    states = bytearray([0xFF]) * (max_id + 1)
+                    for jid, res, phase in cur.execute('SELECT id,result,phase FROM jobs'):
+                        states[jid] = (_journal_code(res) << 2) | phase
+                else:
+                    states = {jid: (_journal_code(res) << 2) | phase
+                              for jid, res, phase in cur.execute('SELECT id,result,phase FROM jobs')}
+            rec = _loads_canonical(raw)
             check(dump(rec) == raw and rec['manifest'] == key and isinstance(rec['events'], list)
                   and rec['events'], 'wrong journal')
             for event in rec['events']:
-                check(isinstance(event, list) and len(event) == 2, 'invalid event')
+                if not isinstance(event, list) or len(event) != 2:
+                    raise ValueError('invalid event')
                 n, result = event
-                check(type(n) is int and isinstance(result, str), 'invalid event')
-                old, phase = db.execute('SELECT result,phase FROM jobs WHERE id=?', (n,)).fetchone()
-                check((result == 'BEGIN' and (old is None or old.startswith('SKIP:'))) or
-                      (old == 'BEGIN' and (result in ('DONE', 'ERROR') or result.startswith('SKIP:'))) or
-                      (result == 'RECONCILED_DONE' and old in ('BEGIN', 'ERROR') and CLASSES[phase] == 'REWRITE'),
-                      'invalid journal transition')
-                db.execute('UPDATE jobs SET result=? WHERE id=?', (result, n))
+                if type(n) is not int or not isinstance(result, str):
+                    raise ValueError('invalid event')
+                if dense:
+                    if n < 0 or n > max_id:
+                        raise TypeError('cannot unpack non-iterable NoneType object')
+                    packed = states[n]
+                    if packed == 0xFF:
+                        raise TypeError('cannot unpack non-iterable NoneType object')
+                else:
+                    packed = states.get(n)
+                    if packed is None:
+                        raise TypeError('cannot unpack non-iterable NoneType object')
+                old_s = packed >> 2
+                phase = packed & 3
+                if result == 'BEGIN':
+                    if old_s != _J_NONE and old_s != _J_SKIP:
+                        raise ValueError('invalid journal transition')
+                    new_s = _J_BEGIN
+                elif old_s == _J_BEGIN:
+                    if result == 'DONE':
+                        new_s = _J_DONE
+                    elif result == 'ERROR':
+                        new_s = _J_ERROR
+                    elif result.startswith('SKIP:'):
+                        new_s = _J_SKIP
+                    elif result == 'RECONCILED_DONE' and phase == _REWRITE_PHASE:
+                        new_s = _J_RECONCILED
+                    else:
+                        raise ValueError('invalid journal transition')
+                elif result == 'RECONCILED_DONE' and old_s == _J_ERROR and phase == _REWRITE_PHASE:
+                    new_s = _J_RECONCILED
+                else:
+                    raise ValueError('invalid journal transition')
+                states[n] = (new_s << 2) | phase
+                updates[n] = result
+                if len(updates) >= 16384:
+                    cur.executemany(update_sql, ((r, i) for i, r in updates.items()))
+                    updates.clear()
+    if updates:
+        cur.executemany(update_sql, ((r, i) for i, r in updates.items()))
+        updates.clear()
     db.commit()
     def append(events, reasons=None):
         record = dict(manifest=key, events=events)
@@ -1481,16 +1571,25 @@ def journal(stack, root, key, db, act, existing=False):
 def preflight(db, filesystems, args):
     recovering = getattr(args, 'mode', None) == 'reconcile'
     costs = Counter()
+    ins = db.cursor()
+    seen = set()
     for name, raw, cost, result in db.execute('SELECT target,raw,cost,result FROM jobs ORDER BY id'):
         if STOP.is_set():
             raise KeyboardInterrupt
-        op = json.loads(raw)
+        op = _loads_canonical(raw)
         if cost and result not in COMPLETE:
             costs[name] += cost
+        is_dir = directory_op(op)
         for rawname in op['paths']:
             p = path(rawname)
-            rel = p if directory_op(op) else (p.rpartition(b'/')[0] or b'.')
-            if db.execute('INSERT OR IGNORE INTO dirs VALUES(?,?)', (name, rel)).rowcount:
+            rel = p if is_dir else (p.rpartition(b'/')[0] or b'.')
+            key_dir = (name, rel)
+            if key_dir in seen:
+                continue
+            if len(seen) >= 16384:
+                seen.clear()
+            seen.add(key_dir)
+            if ins.execute('INSERT OR IGNORE INTO dirs VALUES(?,?)', key_dir).rowcount:
                 try:
                     if scan_directory(filesystems[name], rel) and (recovering or getattr(args, 'apply', False)):
                         raise ValueError('stray .metafix-* entry; reconcile before apply')
@@ -1687,17 +1786,26 @@ def job_groups(db, batch_size):
 
 def perform(db, fs, args, append, native, counts):
     used = exhausted = 0
+    impact = Counter()
+    impact_sql = 'INSERT INTO impact VALUES(?,?,?,?) ON CONFLICT(ds,top,result) DO UPDATE SET n=n+excluded.n'
     if not append:
         db.execute('CREATE TABLE impact(ds TEXT,top TEXT,result TEXT,n INTEGER, '
                    'PRIMARY KEY(ds,top,result)) WITHOUT ROWID')
+
+    def flush_impact():
+        if impact:
+            db.executemany(impact_sql, ((ds, top, res, n) for (ds, top, res), n in impact.items()))
+            impact.clear()
 
     def record(op, result):
         counts[result] += 1
         if not append:
             raw = path(op['paths'][0])
-            top = raw.split(b'/')[0] if directory_op(op) or b'/' in raw else b'.'
-            db.execute('INSERT INTO impact VALUES(?,?,?,1) ON CONFLICT(ds,top,result) '
-                       'DO UPDATE SET n=n+1', (target(op['snapshot'])[0], ma.esc(top), result))
+            slash = raw.find(b'/')
+            top = raw[:slash] if slash >= 0 else (raw if directory_op(op) else b'.')
+            impact[(target(op['snapshot'])[0], ma.esc(top), result)] += 1
+            if len(impact) >= 4096:
+                flush_impact()
 
     workers = Workers(args.jobs, lambda op: execute(op, fs[op['snapshot']], native, args))
     try:
@@ -1712,11 +1820,11 @@ def perform(db, fs, args, append, native, counts):
                 batch = []
                 for n, raw, cost, previous, _ in rows:
                     if previous in COMPLETE:
-                        record(json.loads(raw), CLASSES[phase] + ':RESUMED')
+                        record(_loads_canonical(raw), CLASSES[phase] + ':RESUMED')
                     elif cost + used > args.max_bytes:
-                        record(json.loads(raw), 'REWRITE:BUDGET')
+                        record(_loads_canonical(raw), 'REWRITE:BUDGET')
                     else:
-                        batch.append((n, json.loads(raw)))
+                        batch.append((n, _loads_canonical(raw)))
                         used += cost
                         if (not grouped and append and batch[-1][1]['op'] == 'DIR_TOUCH' and
                                 batch[-1][1]['zap'] == 'fat' and args.fat_zap == 'random'):
@@ -1761,6 +1869,7 @@ def perform(db, fs, args, append, native, counts):
     finally:
         workers.close()
     if not append:
+        flush_impact()
         for ds, top, result, n in db.execute('SELECT * FROM impact ORDER BY ds,top,result'):
             print('PRECHECK', dump(dict(dataset=ds, top=top, result=result, count=n)).decode().strip())
 
@@ -1990,30 +2099,62 @@ def prove_directory(op, fs):
         return op['oid']
 
 
+def _sample_threshold(percent):
+    if percent >= 100:
+        return None
+    numerator, denominator = percent.as_integer_ratio()
+    den = 100 * denominator
+    threshold = ((numerator << 256) + den - 1) // den
+    if threshold >= (1 << 256):
+        return None
+    if threshold <= 0:
+        return b''
+    return threshold.to_bytes(32, 'big')
+
+
+def _make_sampler(seed, percent):
+    limit = _sample_threshold(percent)
+    if limit is None:
+        return lambda kind, n: True
+    if not limit:
+        return lambda kind, n: False
+    bases = {kind: hashlib.sha256(dump([seed, kind, 0])[:-3]) for kind in CLASSES}
+
+    def select(kind, n):
+        h = bases[kind].copy()
+        h.update(b'%d]\n' % n)
+        return h.digest() < limit
+
+    return select
+
+
 def sample_hash(seed, kind, n):
     return digest(dump([seed, kind, n]))
 
 
 def sampled(seed, kind, n, percent):
-    if percent == 100:
+    limit = _sample_threshold(percent)
+    if limit is None:
         return True
-    numerator, denominator = percent.as_integer_ratio()
-    roll = int(sample_hash(seed, kind, n), 16)
-    return roll * 100 * denominator < (numerator << 256)
+    if not limit:
+        return False
+    return hashlib.sha256(dump([seed, kind, n])).digest() < limit
 
 
 def cover_done(db, root, manifest, seed):
     # Only journal replay tells us which classes missed every DONE row.
-    missing = db.execute("""SELECT phase FROM jobs WHERE result='DONE'
-                            EXCEPT SELECT phase FROM jobs WHERE result='DONE' AND raw IS NOT NULL""")
+    missing = db.execute("SELECT phase FROM jobs WHERE result='DONE' GROUP BY phase HAVING COUNT(raw)=0")
     extra = set()
     for phase, in missing:
+        base = hashlib.sha256(dump([seed, CLASSES[phase], 0])[:-3])
         rows = db.execute("SELECT id FROM jobs WHERE result='DONE' AND phase=?", (phase,))
         best = None
         for n, in rows:
             if STOP.is_set():
                 raise KeyboardInterrupt
-            rank = (sample_hash(seed, CLASSES[phase], n), n)
+            h = base.copy()
+            h.update(b'%d]\n' % n)
+            rank = (h.digest(), n)
             if best is None or rank < best:
                 best = rank
         if best is not None:
@@ -2144,8 +2285,7 @@ def apply(args):
             percent = args.sample_percent if args.sample_percent is not None else 100
             summary = {kind:dict(VERIFIED_DONE=0, CHANGED_SINCE=0, UNRESOLVED=0, SKIPPED=0, checked=0, bytes_hashed=0)
                        for kind in CLASSES}
-            def select(kind, n):
-                return sampled(seed, kind, n, percent)
+            select = _make_sampler(seed, percent)
             print('verify-done seed', ascii(seed), 'sample_percent', percent, flush=True)
             progress = ma.Progress()
             done = threading.Event()

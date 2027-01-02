@@ -140,8 +140,11 @@ def stable(expected, actual):
     verify_skip('CHANGED', 'identity changed', **stat_pairs(expected, actual, 'dev ino size mtime_ns ctime_ns'))
 
 
+_DUMP_ENCODE = json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False).encode
+
+
 def dump(data):
-    return (json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii')
+    return (_DUMP_ENCODE(data) + '\n').encode('ascii')
 
 
 def digest(data):
@@ -156,22 +159,29 @@ def target(name):
     return ds, snap
 
 
+_ESCAPES = {b'\\': b'\\', b't': b'\t', b'n': b'\n', b'r': b'\r'}
+_ESCAPE_RE = re.compile(rb'\\(x[0-9a-f]{2}|.)')
+
+
+def _decode_escape(m):
+    k = m[1]
+    if len(k) == 3:
+        return bytes([int(k[1:], 16)])
+    check(k in _ESCAPES, 'invalid escape')
+    return _ESCAPES[k]
+
+
 def path(field):
     raw = field.encode('utf8')
     if b'\\' in raw:
-        escapes = {b'\\': b'\\', b't': b'\t', b'n': b'\n', b'r': b'\r'}
-
-        def decode(m):
-            k = m[1]
-            if len(k) == 3:
-                return bytes([int(k[1:], 16)])
-            check(k in escapes, 'invalid escape')
-            return escapes[k]
-        raw = re.sub(rb'\\(x[0-9a-f]{2}|.)', decode, raw)
-    check(ma.esc(raw) == field and b'\0' not in raw, 'noncanonical path')
+        raw = _ESCAPE_RE.sub(_decode_escape, raw)
+        check(ma.esc(raw) == field and b'\0' not in raw, 'noncanonical path')
+    elif b'\0' in raw or b'\t' in raw or b'\n' in raw or b'\r' in raw:
+        raise ValueError('noncanonical path')
     if raw != b'.':
         for part in raw.split(b'/'):
-            check(part.lower() not in (b'', b'.', b'..', b'.zfs'), 'unsafe path')
+            if not part or (part[0] == 46 and (part == b'.' or part == b'..' or part.lower() == b'.zfs')):
+                raise ValueError('unsafe path')
     return raw
 
 
@@ -200,31 +210,85 @@ def regular(parent, name):
               'input changed: ' + name)
 
 
-def lines(f, h):
+def _line_parts(f, h=None):
+    read = f.read
+    update = h.update if h is not None else None
+    carry = b''
     while True:
-        line = f.readline(LIMIT + 1)
-        if not line:
+        chunk = read(262144)
+        if not chunk:
+            if carry:
+                raise ValueError('oversize/truncated record')
             return
-        check(len(line) <= LIMIT and line.endswith(b'\n'), 'oversize/truncated record')
-        h.update(line)
-        yield line
+        if update is not None:
+            update(chunk)
+        if carry:
+            chunk = carry + chunk
+            carry = b''
+        nl = chunk.rfind(b'\n')
+        if nl < 0:
+            if len(chunk) >= LIMIT:
+                raise ValueError('oversize/truncated record')
+            carry = chunk
+            continue
+        if nl + 1 < len(chunk):
+            carry = chunk[nl + 1:]
+            if len(carry) >= LIMIT:
+                raise ValueError('oversize/truncated record')
+            chunk = chunk[:nl]
+        else:
+            chunk = chunk[:-1]
+        parts = chunk.split(b'\n')
+        if len(chunk) >= LIMIT:
+            for part in parts:
+                if len(part) >= LIMIT:
+                    raise ValueError('oversize/truncated record')
+        yield parts
+
+
+def lines(f, h=None):
+    for parts in _line_parts(f, h):
+        for part in parts:
+            yield part + b'\n'
+
+
+def _rows(root, name, hashes, header):
+    cols = header.split()
+    expected = '\t'.join(cols).encode()
+    ncols = len(cols)
+    h = hashlib.sha256()
+    with regular(root, name) as f:
+        first = True
+        for parts in _line_parts(f, h):
+            for raw in parts:
+                if first:
+                    first = False
+                    check(raw == expected, 'bad ' + name + ' header')
+                    continue
+                row = raw.decode('utf8')
+                if '\r' in row:
+                    raise ValueError('unexpected CR')
+                values = row.split('\t')
+                if len(values) != ncols:
+                    raise ValueError('malformed ' + name)
+                yield values
+        check(not first, 'bad ' + name + ' header')
+    hashes[name] = h.hexdigest()
 
 
 def records(root, name, hashes, header=None):
+    if header:
+        cols = header.split()
+        for values in _rows(root, name, hashes, header):
+            yield dict(zip(cols, values))
+        return
     h = hashlib.sha256()
     with regular(root, name) as f:
-        stream = lines(f, h)
-        if header:
-            cols = header.split()
-            check(next(stream, None) == ('\t'.join(cols) + '\n').encode(), 'bad ' + name + ' header')
-        for line in stream:
-            row = line[:-1].decode('utf8')
-            check('\r' not in row, 'unexpected CR')
-            if header:
-                values = row.split('\t')
-                check(len(values) == len(cols), 'malformed ' + name)
-                yield dict(zip(cols, values))
-            else:
+        for parts in _line_parts(f, h):
+            for raw in parts:
+                row = raw.decode('utf8')
+                if '\r' in row:
+                    raise ValueError('unexpected CR')
                 yield row
     hashes[name] = h.hexdigest()
 
@@ -263,104 +327,141 @@ def audit_summary(root, hashes):
     return stats, guids
 
 
+_TCH = {k: i for i, k in enumerate(ma.TOUCHES.split())}
+_T_SNAP, _T_OID, _T_PATH, _T_TYPE, _T_REASON, _T_DOFF, _T_ZAPK, _T_ZAPR = (
+    _TCH[k] for k in ('snapshot', 'object', 'path', 'type', 'reason', 'dnode_offset', 'zap_kind', 'zap_raidz_blocks'))
+
+_OBJ = {k: i for i, k in enumerate(ma.OBJECTS.split())}
+(_O_SNAP, _O_OID, _O_PATH, _O_TYPE, _O_SIZE, _O_DNCLS, _O_ZAPR, _O_ZAPS,
+ _O_INDR, _O_CLS, _O_DOFF, _O_LINKS, _O_EXCL, _O_ZAPK) = (
+    _OBJ[k] for k in ('snapshot', 'object', 'path', 'type', 'size', 'dnode_block_vdev_class',
+                      'zap_raidz_blocks', 'zap_special_blocks', 'indirect_raidz_blocks',
+                      'class', 'dnode_offset', 'links', 'excluded', 'zap_kind'))
+_REP_SHARED = (
+    (_T_PATH, _O_PATH), (_T_TYPE, _O_TYPE), (_T_DOFF, _O_DOFF),
+    (_T_ZAPK, _O_ZAPK), (_T_ZAPR, _O_ZAPR),
+)
+check(_O_PATH < _O_EXCL, 'unexpected OBJECTS column order')
+
+
 def representatives(root, hashes, remaining):
     # metaaudit emits at most one DNODE marker per 16 KiB block, in
     # block order. Standalone DNODE may be delayed until the block ends.
     last = {}
-    for row in records(root, 'touchset.tsv', hashes, ma.TOUCHES):
-        path(row['path'])
-        name = row['snapshot']
+    for row in _rows(root, 'touchset.tsv', hashes, ma.TOUCHES):
+        path(row[_T_PATH])
+        name = row[_T_SNAP]
         remaining[name]['selected_paths'] -= 1
-        reason = row['reason']
-        if reason in ('ZAP', 'SPILL_TOUCH'):
+        reason = row[_T_REASON]
+        if reason == 'ZAP' or reason == 'SPILL_TOUCH':
             continue
-        oid, offset = int(row['object']), int(row['dnode_offset'])
+        oid, offset = int(row[_T_OID]), int(row[_T_DOFF])
         check(reason in ('DNODE', 'ZAP+DNODE', 'SPILL_TOUCH+DNODE') and
               oid > 0 and offset == (oid >> 5) << 14 and offset > last.get(name, -1),
               'invalid or duplicate dnode representative')
         last[name] = offset
-        yield row
+        yield name, oid, row
 
 
 def candidates(root, hashes, stats, args, omitted):
     remaining = {k: v.copy() for k, v in stats.items()}
     reps = representatives(root, hashes, remaining)
     rep = next(reps, None)
-    stream = records(root, 'objects.tsv', hashes, ma.OBJECTS)
+    stream = _rows(root, 'objects.tsv', hashes, ma.OBJECTS)
     prev = Counter()
-    for (name, oid), group in itertools.groupby(stream, lambda r: (r['snapshot'], int(r['object']))):
-        check(oid > prev[name], 'repeated or unordered object')
+    classes_set = set(args.classes)
+    datasets_set = set(args.dataset) if args.dataset else None
+    top_bytes = os.fsencode(args.top) if args.top is not None else None
+    want_dnode = 'DNODE_TOUCH' in classes_set
+    micro_only = args.micro_only
+    for (name, oid), group in itertools.groupby(stream, lambda r: (r[_O_SNAP], int(r[_O_OID]))):
+        if oid <= prev[name]:
+            raise ValueError('repeated or unordered object')
         prev[name] = oid
         first = next(group)
-        kind = first['type']
-        op = first['class']
-        check(op not in ('DNODE_TOUCH', 'DIR_TOUCH'), 'fixer class in audit inventory')
-        size = int(first['size'])
-        check(size >= 0, 'negative size')
-        if kind == 'directory' and op in ('TOUCH', 'DIRSPILL'):
+        kind = first[_O_TYPE]
+        raw_cls = first[_O_CLS]
+        if raw_cls == 'DNODE_TOUCH' or raw_cls == 'DIR_TOUCH':
+            raise ValueError('fixer class in audit inventory')
+        op = raw_cls
+        size = int(first[_O_SIZE])
+        if size < 0:
+            raise ValueError('negative size')
+        zap_kind = first[_O_ZAPK]
+        if kind == 'directory' and (op == 'TOUCH' or op == 'DIRSPILL'):
             op = 'DIR_TOUCH'
-            if args.micro_only and first['zap_kind'] != 'micro':
+            if micro_only and zap_kind != 'micro':
                 op = None
-        if rep and (name, oid) == (rep['snapshot'], int(rep['object'])):
-            reason = ('SPILL_TOUCH+DNODE' if first['class'] == 'SPILL_TOUCH' else
+        if rep is not None and name == rep[0] and oid == rep[1]:
+            rep_row = rep[2]
+            reason = ('SPILL_TOUCH+DNODE' if raw_cls == 'SPILL_TOUCH' else
                       'ZAP+DNODE' if kind == 'directory' and
-                      (int(first['zap_raidz_blocks']) or int(first['indirect_raidz_blocks'])) else 'DNODE')
-            shared = ('path', 'type', 'dnode_offset', 'zap_kind', 'zap_raidz_blocks')
-            check(rep['reason'] == reason and all(rep[k] == first[k] for k in shared) and
-                  first['dnode_block_vdev_class'] == 'raidz' and
-                  ((kind == 'directory' and first['zap_kind'] in ('micro', 'fat') and
-                    first['class'] in ('TOUCH', 'DIRSPILL')) or
-                   (kind == 'file' and first['zap_kind'] == '-' and first['class'] in ('TOUCH', 'SPILL_TOUCH'))),
+                      (int(first[_O_ZAPR]) or int(first[_O_INDR])) else 'DNODE')
+            check(rep_row[_T_REASON] == reason and all(rep_row[ti] == first[oi] for ti, oi in _REP_SHARED) and
+                  first[_O_DNCLS] == 'raidz' and
+                  ((kind == 'directory' and zap_kind in ('micro', 'fat') and
+                    raw_cls in ('TOUCH', 'DIRSPILL')) or
+                   (kind == 'file' and zap_kind == '-' and raw_cls in ('TOUCH', 'SPILL_TOUCH'))),
                   'dnode representative disagrees with inventory')
             rep = next(reps, None)
             # One job per object. A selected ZAP/spill operation already
             # dirties this dnode; never invalidate its ctime check first.
-            if 'DNODE_TOUCH' in args.classes and op not in args.classes:
+            if want_dnode and op not in classes_set:
                 op = 'DNODE_TOUCH'
-        cost = size if op == 'REWRITE' else 0
-        remaining[name]['objects'] -= 1
-        remaining[name]['rewrite_bytes'] -= cost
-        ds = name.partition('@')[0]
-        selected = (op in args.classes and (not args.dataset or ds in args.dataset))
+        rem = remaining[name]
+        rem['objects'] -= 1
+        if op == 'REWRITE':
+            rem['rewrite_bytes'] -= size
+        selected = (op in classes_set and (datasets_set is None or name.partition('@')[0] in datasets_set))
         names = []
         last = None
         count = stored = 0
-        for row in itertools.chain((first,), group):
+        row = first
+        while True:
             count += 1
             if count > 1:
-                check(kind != 'directory' and all(row[k] == v for k, v in first.items()
-                                                   if k not in ('path', 'excluded')), 'link disagreement')
-            check(row['excluded'] in ('0', '1'), 'bad exclusion')
-            if not selected:
-                continue
-            p = path(row['path'])
-            check(last is None or last < p, 'duplicate/unordered link')
-            last = p
-            top = p.split(b'/')[0] if kind == 'directory' or b'/' in p else b'.'
-            if (row['excluded'] == '1' or (args.top is not None and top != os.fsencode(args.top))
-                    or any(c.lower().startswith(PREFIX) for c in p.split(b'/'))):
-                omitted['excluded_or_outside_top'] += 1
-                selected = False
-            elif count > MAX_LINKS:
-                selected = False
-                omitted['too_many_links'] += 1
-            else:
-                stored += len(p)
-                check(stored <= LIMIT, 'oversize hardlink group')
-                names.append(row['path'])
+                check(kind != 'directory' and row[:_O_PATH] == first[:_O_PATH] and
+                      row[_O_PATH + 1:_O_EXCL] == first[_O_PATH + 1:_O_EXCL] and
+                      row[_O_EXCL + 1:] == first[_O_EXCL + 1:], 'link disagreement')
+            excl = row[_O_EXCL]
+            if excl != '0' and excl != '1':
+                raise ValueError('bad exclusion')
+            if selected:
+                raw_path = row[_O_PATH]
+                p = path(raw_path)
+                if last is not None and last >= p:
+                    raise ValueError('duplicate/unordered link')
+                last = p
+                slash = p.find(b'/')
+                top = p[:slash] if slash >= 0 else (p if kind == 'directory' else b'.')
+                if (excl == '1' or (top_bytes is not None and top != top_bytes)
+                        or (b'.' in p and any(c[0] == 46 and c.lower().startswith(PREFIX) for c in p.split(b'/')))):
+                    omitted['excluded_or_outside_top'] += 1
+                    selected = False
+                elif count > MAX_LINKS:
+                    selected = False
+                    omitted['too_many_links'] += 1
+                else:
+                    stored += len(p)
+                    if stored > LIMIT:
+                        raise ValueError('oversize hardlink group')
+                    names.append(raw_path)
+            row = next(group, None)
+            if row is None:
+                break
         if not selected:
             continue
         if op == 'DNODE_TOUCH':
-            if kind == 'file' and (count != 1 or int(first['links']) != 1):
+            if kind == 'file' and (count != 1 or int(first[_O_LINKS]) != 1):
                 omitted['hardlinked_dnode'] += 1
                 continue
         else:
             check(kind == ('directory' if op == 'DIR_TOUCH' else 'file'), 'bad candidate type')
-        if kind == 'file' and count != int(first['links']):
+        if kind == 'file' and count != int(first[_O_LINKS]):
             omitted['incomplete_links'] += 1
             continue
         yield dict(snapshot=name, oid=oid, paths=names, op=op, size=size,
-                   zap=first['zap_kind'], blocks=int(first['zap_raidz_blocks']) + int(first['zap_special_blocks']))
+                   zap=zap_kind, blocks=int(first[_O_ZAPR]) + int(first[_O_ZAPS]))
     check(rep is None, 'unmatched dnode representative')
     check(not any(any(s.values()) for s in remaining.values()), 'audit counts disagree')
 
@@ -373,15 +474,27 @@ def live_allowed(op):
     return op['op'] == 'DNODE_TOUCH' or (op['op'] == 'DIR_TOUCH' and op['zap'] == 'micro')
 
 
+_CLASSES_SET = frozenset(CLASSES)
+
+
 def validate(op, targets):
-    check(op['snapshot'] in targets and op['op'] in CLASSES and op['oid'] > 0 and
+    kind = op['op']
+    check(op['snapshot'] in targets and kind in _CLASSES_SET and op['oid'] > 0 and
           op['size'] >= 0 and op['blocks'] >= 0, 'bad op')
-    names = [path(n) for n in op['paths']]
-    check(0 < len(names) <= MAX_LINKS and names == sorted(set(names)), 'bad links')
-    if op['op'] == 'DNODE_TOUCH':
-        check(len(names) == 1, 'dnode touch requires a single name')
-    if directory_op(op):
-        check(len(names) == 1 and op['zap'] in ('micro', 'fat'), 'bad directory')
+    raw_paths = op['paths']
+    n = len(raw_paths)
+    if n == 1:
+        names = [path(raw_paths[0])]
+    else:
+        check(0 < n <= MAX_LINKS, 'bad links')
+        names = [path(p) for p in raw_paths]
+        for i in range(1, n):
+            if names[i - 1] >= names[i]:
+                raise ValueError('bad links')
+    if kind == 'DNODE_TOUCH':
+        check(n == 1, 'dnode touch requires a single name')
+    if kind == 'DIR_TOUCH' or (kind == 'DNODE_TOUCH' and op['zap'] != '-'):
+        check(n == 1 and op['zap'] in ('micro', 'fat'), 'bad directory')
     else:
         check(b'.' not in names and op['zap'] == '-', 'bad file')
     return names

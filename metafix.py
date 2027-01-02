@@ -140,8 +140,19 @@ def stable(expected, actual):
     verify_skip('CHANGED', 'identity changed', **stat_pairs(expected, actual, 'dev ino size mtime_ns ctime_ns'))
 
 
+_DUMP_ENCODE = json.JSONEncoder(sort_keys=True, separators=(',', ':'), allow_nan=False).encode
+_JSON_DECODE = json.JSONDecoder().decode
+
+
 def dump(data):
-    return (json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii')
+    return (_DUMP_ENCODE(data) + '\n').encode('ascii')
+
+
+def _loads_canonical(raw):
+    try:
+        return _JSON_DECODE(raw.decode('ascii'))
+    except UnicodeDecodeError:
+        return json.loads(raw)
 
 
 def digest(data):
@@ -156,22 +167,29 @@ def target(name):
     return ds, snap
 
 
+_ESCAPES = {b'\\': b'\\', b't': b'\t', b'n': b'\n', b'r': b'\r'}
+_ESCAPE_RE = re.compile(rb'\\(x[0-9a-f]{2}|.)')
+
+
+def _decode_escape(m):
+    k = m[1]
+    if len(k) == 3:
+        return bytes([int(k[1:], 16)])
+    check(k in _ESCAPES, 'invalid escape')
+    return _ESCAPES[k]
+
+
 def path(field):
     raw = field.encode('utf8')
     if b'\\' in raw:
-        escapes = {b'\\': b'\\', b't': b'\t', b'n': b'\n', b'r': b'\r'}
-
-        def decode(m):
-            k = m[1]
-            if len(k) == 3:
-                return bytes([int(k[1:], 16)])
-            check(k in escapes, 'invalid escape')
-            return escapes[k]
-        raw = re.sub(rb'\\(x[0-9a-f]{2}|.)', decode, raw)
-    check(ma.esc(raw) == field and b'\0' not in raw, 'noncanonical path')
+        raw = _ESCAPE_RE.sub(_decode_escape, raw)
+        check(ma.esc(raw) == field and b'\0' not in raw, 'noncanonical path')
+    elif b'\0' in raw or b'\t' in raw or b'\n' in raw or b'\r' in raw:
+        raise ValueError('noncanonical path')
     if raw != b'.':
         for part in raw.split(b'/'):
-            check(part.lower() not in (b'', b'.', b'..', b'.zfs'), 'unsafe path')
+            if not part or (part[0] == 46 and (part == b'.' or part == b'..' or part.lower() == b'.zfs')):
+                raise ValueError('unsafe path')
     return raw
 
 
@@ -200,31 +218,85 @@ def regular(parent, name):
               'input changed: ' + name)
 
 
-def lines(f, h):
+def _line_parts(f, h=None):
+    read = f.read
+    update = h.update if h is not None else None
+    carry = b''
     while True:
-        line = f.readline(LIMIT + 1)
-        if not line:
+        chunk = read(262144)
+        if not chunk:
+            if carry:
+                raise ValueError('oversize/truncated record')
             return
-        check(len(line) <= LIMIT and line.endswith(b'\n'), 'oversize/truncated record')
-        h.update(line)
-        yield line
+        if update is not None:
+            update(chunk)
+        if carry:
+            chunk = carry + chunk
+            carry = b''
+        nl = chunk.rfind(b'\n')
+        if nl < 0:
+            if len(chunk) >= LIMIT:
+                raise ValueError('oversize/truncated record')
+            carry = chunk
+            continue
+        if nl + 1 < len(chunk):
+            carry = chunk[nl + 1:]
+            if len(carry) >= LIMIT:
+                raise ValueError('oversize/truncated record')
+            chunk = chunk[:nl]
+        else:
+            chunk = chunk[:-1]
+        parts = chunk.split(b'\n')
+        if len(chunk) >= LIMIT:
+            for part in parts:
+                if len(part) >= LIMIT:
+                    raise ValueError('oversize/truncated record')
+        yield parts
+
+
+def lines(f, h=None):
+    for parts in _line_parts(f, h):
+        for part in parts:
+            yield part + b'\n'
+
+
+def _rows(root, name, hashes, header):
+    cols = header.split()
+    expected = '\t'.join(cols).encode()
+    ncols = len(cols)
+    h = hashlib.sha256()
+    with regular(root, name) as f:
+        first = True
+        for parts in _line_parts(f, h):
+            for raw in parts:
+                if first:
+                    first = False
+                    check(raw == expected, 'bad ' + name + ' header')
+                    continue
+                row = raw.decode('utf8')
+                if '\r' in row:
+                    raise ValueError('unexpected CR')
+                values = row.split('\t')
+                if len(values) != ncols:
+                    raise ValueError('malformed ' + name)
+                yield values
+        check(not first, 'bad ' + name + ' header')
+    hashes[name] = h.hexdigest()
 
 
 def records(root, name, hashes, header=None):
+    if header:
+        cols = header.split()
+        for values in _rows(root, name, hashes, header):
+            yield dict(zip(cols, values))
+        return
     h = hashlib.sha256()
     with regular(root, name) as f:
-        stream = lines(f, h)
-        if header:
-            cols = header.split()
-            check(next(stream, None) == ('\t'.join(cols) + '\n').encode(), 'bad ' + name + ' header')
-        for line in stream:
-            row = line[:-1].decode('utf8')
-            check('\r' not in row, 'unexpected CR')
-            if header:
-                values = row.split('\t')
-                check(len(values) == len(cols), 'malformed ' + name)
-                yield dict(zip(cols, values))
-            else:
+        for parts in _line_parts(f, h):
+            for raw in parts:
+                row = raw.decode('utf8')
+                if '\r' in row:
+                    raise ValueError('unexpected CR')
                 yield row
     hashes[name] = h.hexdigest()
 
@@ -263,104 +335,141 @@ def audit_summary(root, hashes):
     return stats, guids
 
 
+_TCH = {k: i for i, k in enumerate(ma.TOUCHES.split())}
+_T_SNAP, _T_OID, _T_PATH, _T_TYPE, _T_REASON, _T_DOFF, _T_ZAPK, _T_ZAPR = (
+    _TCH[k] for k in ('snapshot', 'object', 'path', 'type', 'reason', 'dnode_offset', 'zap_kind', 'zap_raidz_blocks'))
+
+_OBJ = {k: i for i, k in enumerate(ma.OBJECTS.split())}
+(_O_SNAP, _O_OID, _O_PATH, _O_TYPE, _O_SIZE, _O_DNCLS, _O_ZAPR, _O_ZAPS,
+ _O_INDR, _O_CLS, _O_DOFF, _O_LINKS, _O_EXCL, _O_ZAPK) = (
+    _OBJ[k] for k in ('snapshot', 'object', 'path', 'type', 'size', 'dnode_block_vdev_class',
+                      'zap_raidz_blocks', 'zap_special_blocks', 'indirect_raidz_blocks',
+                      'class', 'dnode_offset', 'links', 'excluded', 'zap_kind'))
+_REP_SHARED = (
+    (_T_PATH, _O_PATH), (_T_TYPE, _O_TYPE), (_T_DOFF, _O_DOFF),
+    (_T_ZAPK, _O_ZAPK), (_T_ZAPR, _O_ZAPR),
+)
+check(_O_PATH < _O_EXCL, 'unexpected OBJECTS column order')
+
+
 def representatives(root, hashes, remaining):
     # metaaudit emits at most one DNODE marker per 16 KiB block, in
     # block order. Standalone DNODE may be delayed until the block ends.
     last = {}
-    for row in records(root, 'touchset.tsv', hashes, ma.TOUCHES):
-        path(row['path'])
-        name = row['snapshot']
+    for row in _rows(root, 'touchset.tsv', hashes, ma.TOUCHES):
+        path(row[_T_PATH])
+        name = row[_T_SNAP]
         remaining[name]['selected_paths'] -= 1
-        reason = row['reason']
-        if reason in ('ZAP', 'SPILL_TOUCH'):
+        reason = row[_T_REASON]
+        if reason == 'ZAP' or reason == 'SPILL_TOUCH':
             continue
-        oid, offset = int(row['object']), int(row['dnode_offset'])
+        oid, offset = int(row[_T_OID]), int(row[_T_DOFF])
         check(reason in ('DNODE', 'ZAP+DNODE', 'SPILL_TOUCH+DNODE') and
               oid > 0 and offset == (oid >> 5) << 14 and offset > last.get(name, -1),
               'invalid or duplicate dnode representative')
         last[name] = offset
-        yield row
+        yield name, oid, row
 
 
 def candidates(root, hashes, stats, args, omitted):
     remaining = {k: v.copy() for k, v in stats.items()}
     reps = representatives(root, hashes, remaining)
     rep = next(reps, None)
-    stream = records(root, 'objects.tsv', hashes, ma.OBJECTS)
+    stream = _rows(root, 'objects.tsv', hashes, ma.OBJECTS)
     prev = Counter()
-    for (name, oid), group in itertools.groupby(stream, lambda r: (r['snapshot'], int(r['object']))):
-        check(oid > prev[name], 'repeated or unordered object')
+    classes_set = set(args.classes)
+    datasets_set = set(args.dataset) if args.dataset else None
+    top_bytes = os.fsencode(args.top) if args.top is not None else None
+    want_dnode = 'DNODE_TOUCH' in classes_set
+    micro_only = args.micro_only
+    for (name, oid), group in itertools.groupby(stream, lambda r: (r[_O_SNAP], int(r[_O_OID]))):
+        if oid <= prev[name]:
+            raise ValueError('repeated or unordered object')
         prev[name] = oid
         first = next(group)
-        kind = first['type']
-        op = first['class']
-        check(op not in ('DNODE_TOUCH', 'DIR_TOUCH'), 'fixer class in audit inventory')
-        size = int(first['size'])
-        check(size >= 0, 'negative size')
-        if kind == 'directory' and op in ('TOUCH', 'DIRSPILL'):
+        kind = first[_O_TYPE]
+        raw_cls = first[_O_CLS]
+        if raw_cls == 'DNODE_TOUCH' or raw_cls == 'DIR_TOUCH':
+            raise ValueError('fixer class in audit inventory')
+        op = raw_cls
+        size = int(first[_O_SIZE])
+        if size < 0:
+            raise ValueError('negative size')
+        zap_kind = first[_O_ZAPK]
+        if kind == 'directory' and (op == 'TOUCH' or op == 'DIRSPILL'):
             op = 'DIR_TOUCH'
-            if args.micro_only and first['zap_kind'] != 'micro':
+            if micro_only and zap_kind != 'micro':
                 op = None
-        if rep and (name, oid) == (rep['snapshot'], int(rep['object'])):
-            reason = ('SPILL_TOUCH+DNODE' if first['class'] == 'SPILL_TOUCH' else
+        if rep is not None and name == rep[0] and oid == rep[1]:
+            rep_row = rep[2]
+            reason = ('SPILL_TOUCH+DNODE' if raw_cls == 'SPILL_TOUCH' else
                       'ZAP+DNODE' if kind == 'directory' and
-                      (int(first['zap_raidz_blocks']) or int(first['indirect_raidz_blocks'])) else 'DNODE')
-            shared = ('path', 'type', 'dnode_offset', 'zap_kind', 'zap_raidz_blocks')
-            check(rep['reason'] == reason and all(rep[k] == first[k] for k in shared) and
-                  first['dnode_block_vdev_class'] == 'raidz' and
-                  ((kind == 'directory' and first['zap_kind'] in ('micro', 'fat') and
-                    first['class'] in ('TOUCH', 'DIRSPILL')) or
-                   (kind == 'file' and first['zap_kind'] == '-' and first['class'] in ('TOUCH', 'SPILL_TOUCH'))),
+                      (int(first[_O_ZAPR]) or int(first[_O_INDR])) else 'DNODE')
+            check(rep_row[_T_REASON] == reason and all(rep_row[ti] == first[oi] for ti, oi in _REP_SHARED) and
+                  first[_O_DNCLS] == 'raidz' and
+                  ((kind == 'directory' and zap_kind in ('micro', 'fat') and
+                    raw_cls in ('TOUCH', 'DIRSPILL')) or
+                   (kind == 'file' and zap_kind == '-' and raw_cls in ('TOUCH', 'SPILL_TOUCH'))),
                   'dnode representative disagrees with inventory')
             rep = next(reps, None)
             # One job per object. A selected ZAP/spill operation already
             # dirties this dnode; never invalidate its ctime check first.
-            if 'DNODE_TOUCH' in args.classes and op not in args.classes:
+            if want_dnode and op not in classes_set:
                 op = 'DNODE_TOUCH'
-        cost = size if op == 'REWRITE' else 0
-        remaining[name]['objects'] -= 1
-        remaining[name]['rewrite_bytes'] -= cost
-        ds = name.partition('@')[0]
-        selected = (op in args.classes and (not args.dataset or ds in args.dataset))
+        rem = remaining[name]
+        rem['objects'] -= 1
+        if op == 'REWRITE':
+            rem['rewrite_bytes'] -= size
+        selected = (op in classes_set and (datasets_set is None or name.partition('@')[0] in datasets_set))
         names = []
         last = None
         count = stored = 0
-        for row in itertools.chain((first,), group):
+        row = first
+        while True:
             count += 1
             if count > 1:
-                check(kind != 'directory' and all(row[k] == v for k, v in first.items()
-                                                   if k not in ('path', 'excluded')), 'link disagreement')
-            check(row['excluded'] in ('0', '1'), 'bad exclusion')
-            if not selected:
-                continue
-            p = path(row['path'])
-            check(last is None or last < p, 'duplicate/unordered link')
-            last = p
-            top = p.split(b'/')[0] if kind == 'directory' or b'/' in p else b'.'
-            if (row['excluded'] == '1' or (args.top is not None and top != os.fsencode(args.top))
-                    or any(c.lower().startswith(PREFIX) for c in p.split(b'/'))):
-                omitted['excluded_or_outside_top'] += 1
-                selected = False
-            elif count > MAX_LINKS:
-                selected = False
-                omitted['too_many_links'] += 1
-            else:
-                stored += len(p)
-                check(stored <= LIMIT, 'oversize hardlink group')
-                names.append(row['path'])
+                check(kind != 'directory' and row[:_O_PATH] == first[:_O_PATH] and
+                      row[_O_PATH + 1:_O_EXCL] == first[_O_PATH + 1:_O_EXCL] and
+                      row[_O_EXCL + 1:] == first[_O_EXCL + 1:], 'link disagreement')
+            excl = row[_O_EXCL]
+            if excl != '0' and excl != '1':
+                raise ValueError('bad exclusion')
+            if selected:
+                raw_path = row[_O_PATH]
+                p = path(raw_path)
+                if last is not None and last >= p:
+                    raise ValueError('duplicate/unordered link')
+                last = p
+                slash = p.find(b'/')
+                top = p[:slash] if slash >= 0 else (p if kind == 'directory' else b'.')
+                if (excl == '1' or (top_bytes is not None and top != top_bytes)
+                        or (b'.' in p and any(c[0] == 46 and c.lower().startswith(PREFIX) for c in p.split(b'/')))):
+                    omitted['excluded_or_outside_top'] += 1
+                    selected = False
+                elif count > MAX_LINKS:
+                    selected = False
+                    omitted['too_many_links'] += 1
+                else:
+                    stored += len(p)
+                    if stored > LIMIT:
+                        raise ValueError('oversize hardlink group')
+                    names.append(raw_path)
+            row = next(group, None)
+            if row is None:
+                break
         if not selected:
             continue
         if op == 'DNODE_TOUCH':
-            if kind == 'file' and (count != 1 or int(first['links']) != 1):
+            if kind == 'file' and (count != 1 or int(first[_O_LINKS]) != 1):
                 omitted['hardlinked_dnode'] += 1
                 continue
         else:
             check(kind == ('directory' if op == 'DIR_TOUCH' else 'file'), 'bad candidate type')
-        if kind == 'file' and count != int(first['links']):
+        if kind == 'file' and count != int(first[_O_LINKS]):
             omitted['incomplete_links'] += 1
             continue
         yield dict(snapshot=name, oid=oid, paths=names, op=op, size=size,
-                   zap=first['zap_kind'], blocks=int(first['zap_raidz_blocks']) + int(first['zap_special_blocks']))
+                   zap=zap_kind, blocks=int(first[_O_ZAPR]) + int(first[_O_ZAPS]))
     check(rep is None, 'unmatched dnode representative')
     check(not any(any(s.values()) for s in remaining.values()), 'audit counts disagree')
 
@@ -373,15 +482,27 @@ def live_allowed(op):
     return op['op'] == 'DNODE_TOUCH' or (op['op'] == 'DIR_TOUCH' and op['zap'] == 'micro')
 
 
+_CLASSES_SET = frozenset(CLASSES)
+
+
 def validate(op, targets):
-    check(op['snapshot'] in targets and op['op'] in CLASSES and op['oid'] > 0 and
+    kind = op['op']
+    check(op['snapshot'] in targets and kind in _CLASSES_SET and op['oid'] > 0 and
           op['size'] >= 0 and op['blocks'] >= 0, 'bad op')
-    names = [path(n) for n in op['paths']]
-    check(0 < len(names) <= MAX_LINKS and names == sorted(set(names)), 'bad links')
-    if op['op'] == 'DNODE_TOUCH':
-        check(len(names) == 1, 'dnode touch requires a single name')
-    if directory_op(op):
-        check(len(names) == 1 and op['zap'] in ('micro', 'fat'), 'bad directory')
+    raw_paths = op['paths']
+    n = len(raw_paths)
+    if n == 1:
+        names = [path(raw_paths[0])]
+    else:
+        check(0 < n <= MAX_LINKS, 'bad links')
+        names = [path(p) for p in raw_paths]
+        for i in range(1, n):
+            if names[i - 1] >= names[i]:
+                raise ValueError('bad links')
+    if kind == 'DNODE_TOUCH':
+        check(n == 1, 'dnode touch requires a single name')
+    if kind == 'DIR_TOUCH' or (kind == 'DNODE_TOUCH' and op['zap'] != '-'):
+        check(n == 1 and op['zap'] in ('micro', 'fat'), 'bad directory')
     else:
         check(b'.' not in names and op['zap'] == '-', 'bad file')
     return names
@@ -1185,8 +1306,9 @@ def scan_directory(fs, rel):
     found = False
     with descend(fs.live, rel, fs.dev) as parent, os.scandir(parent) as entries:
         for e in entries:
-            if os.fsencode(e.name).lower().startswith(PREFIX):
-                print('STRAY', fs.ds, repr(rel), repr(e.name), file=sys.stderr, flush=True)
+            ename = e.name
+            if ename.startswith('.') and os.fsencode(ename).lower().startswith(PREFIX):
+                print('STRAY', fs.ds, repr(rel), repr(ename), file=sys.stderr, flush=True)
                 found = True
     return found
 
@@ -1282,6 +1404,10 @@ def load(root, args):
     return key, manifest
 
 
+_CLASS_INDEX = {c: i for i, c in enumerate(CLASSES)}
+_REWRITE_PHASE = _CLASS_INDEX['REWRITE']
+
+
 def spool(db, root, manifest, live_micro=False, select=None):
     # Work from a private copy of precisely the hashed bytes, not a second
     # open of the operator's potentially shared plan. No external sorts.
@@ -1295,33 +1421,60 @@ def spool(db, root, manifest, live_micro=False, select=None):
     h = hashlib.sha256()
     total = n = 0
     last_dnode = {}
+    targets = set(manifest['snapshots'])
+    cur = db.cursor()
+    batch = []
+    insert_sql = 'INSERT INTO jobs VALUES(?,?,?,?,?,NULL,?,?)'
     with regular(root, 'ops.jsonl') as f:
         for n, raw in enumerate(lines(f, h), 1):
             if STOP.is_set():
                 raise KeyboardInterrupt
-            op = json.loads(raw)
-            check(dump(op) == raw, 'noncanonical op')
-            validate(op, manifest['snapshots'])
-            if op['op'] == 'DNODE_TOUCH':
-                block = op['oid'] >> 5
-                check(block > last_dnode.get(op['snapshot'], -1), 'duplicate or unordered DNODE_TOUCH')
-                last_dnode[op['snapshot']] = block
-            check(not live_micro or live_allowed(op),
-                  '--allow-live-micro requires exclusively micro DIR_TOUCH and/or DNODE_TOUCH')
-            phase = CLASSES.index(op['op'])
-            cost = op['size'] if op['op'] == 'REWRITE' else 0
-            if select is not None and not select(op['op'], n):
-                raw = None  # Retain identity + journal state, not unsampled paths.
-            db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,NULL,?,?)',
-                       (n, raw, phase, cost, op['snapshot'], op['oid'], op['zap'] == 'fat'))
-            counts[op['op']] += 1
+            op = _loads_canonical(raw)
+            if dump(op) != raw:
+                raise ValueError('noncanonical op')
+            validate(op, targets)
+            kind = op['op']
+            snap = op['snapshot']
+            oid = op['oid']
+            if kind == 'DNODE_TOUCH':
+                block = oid >> 5
+                check(block > last_dnode.get(snap, -1), 'duplicate or unordered DNODE_TOUCH')
+                last_dnode[snap] = block
+            if live_micro and not live_allowed(op):
+                raise ValueError('--allow-live-micro requires exclusively micro DIR_TOUCH and/or DNODE_TOUCH')
+            phase = _CLASS_INDEX[kind]
+            cost = op['size'] if kind == 'REWRITE' else 0
+            stored = raw if (select is None or select(kind, n)) else None
+            batch.append((n, stored, phase, cost, snap, oid, op['zap'] == 'fat'))
+            if len(batch) >= 4096:
+                cur.executemany(insert_sql, batch)
+                batch.clear()
+            counts[kind] += 1
             total += cost
+    if batch:
+        cur.executemany(insert_sql, batch)
+        batch.clear()
     check(h.hexdigest() == manifest['sha256'] and n == manifest['ops'] and
           dict(counts) == manifest['counts'] and total == manifest['rewrite_bytes'], 'plan mismatch')
     db.commit()
 
 
 COMPLETE = ('DONE', 'RECONCILED_DONE')
+_J_NONE, _J_BEGIN, _J_DONE, _J_ERROR, _J_RECONCILED, _J_SKIP, _J_OTHER = range(7)
+
+
+def _journal_code(res):
+    if res is None:
+        return _J_NONE
+    if res == 'BEGIN':
+        return _J_BEGIN
+    if res == 'DONE':
+        return _J_DONE
+    if res == 'ERROR':
+        return _J_ERROR
+    if res == 'RECONCILED_DONE':
+        return _J_RECONCILED
+    return _J_SKIP if res.startswith('SKIP:') else _J_OTHER
 
 
 def journal(stack, root, key, db, act, existing=False):
@@ -1338,21 +1491,72 @@ def journal(stack, root, key, db, act, existing=False):
     st = os.fstat(fd)
     check(st.st_uid == os.geteuid() and stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and
           not st.st_mode & 0o027 and st.st_dev == os.fstat(root).st_dev, 'unsafe journal')
-    with open(fd, 'rb', closefd=False) as f:
-        for raw in lines(f, hashlib.sha256()):
-            rec = json.loads(raw)
+    cur = db.cursor()
+    states = None
+    dense = False
+    max_id = 0
+    updates = {}
+    update_sql = 'UPDATE jobs SET result=? WHERE id=?'
+    with open(fd, 'rb', closefd=False, buffering=1 << 20) as f:
+        for raw in lines(f):
+            if states is None:
+                max_id, total_jobs = cur.execute('SELECT COALESCE(MAX(id), 0), COUNT(*) FROM jobs').fetchone()
+                dense = 0 <= max_id <= total_jobs * 2 + 1024
+                if dense:
+                    states = bytearray([0xFF]) * (max_id + 1)
+                    for jid, res, phase in cur.execute('SELECT id,result,phase FROM jobs'):
+                        states[jid] = (_journal_code(res) << 2) | phase
+                else:
+                    states = {jid: (_journal_code(res) << 2) | phase
+                              for jid, res, phase in cur.execute('SELECT id,result,phase FROM jobs')}
+            rec = _loads_canonical(raw)
             check(dump(rec) == raw and rec['manifest'] == key and isinstance(rec['events'], list)
                   and rec['events'], 'wrong journal')
             for event in rec['events']:
-                check(isinstance(event, list) and len(event) == 2, 'invalid event')
+                if not isinstance(event, list) or len(event) != 2:
+                    raise ValueError('invalid event')
                 n, result = event
-                check(type(n) is int and isinstance(result, str), 'invalid event')
-                old, phase = db.execute('SELECT result,phase FROM jobs WHERE id=?', (n,)).fetchone()
-                check((result == 'BEGIN' and (old is None or old.startswith('SKIP:'))) or
-                      (old == 'BEGIN' and (result in ('DONE', 'ERROR') or result.startswith('SKIP:'))) or
-                      (result == 'RECONCILED_DONE' and old in ('BEGIN', 'ERROR') and CLASSES[phase] == 'REWRITE'),
-                      'invalid journal transition')
-                db.execute('UPDATE jobs SET result=? WHERE id=?', (result, n))
+                if type(n) is not int or not isinstance(result, str):
+                    raise ValueError('invalid event')
+                if dense:
+                    if n < 0 or n > max_id:
+                        raise TypeError('cannot unpack non-iterable NoneType object')
+                    packed = states[n]
+                    if packed == 0xFF:
+                        raise TypeError('cannot unpack non-iterable NoneType object')
+                else:
+                    packed = states.get(n)
+                    if packed is None:
+                        raise TypeError('cannot unpack non-iterable NoneType object')
+                old_s = packed >> 2
+                phase = packed & 3
+                if result == 'BEGIN':
+                    if old_s != _J_NONE and old_s != _J_SKIP:
+                        raise ValueError('invalid journal transition')
+                    new_s = _J_BEGIN
+                elif old_s == _J_BEGIN:
+                    if result == 'DONE':
+                        new_s = _J_DONE
+                    elif result == 'ERROR':
+                        new_s = _J_ERROR
+                    elif result.startswith('SKIP:'):
+                        new_s = _J_SKIP
+                    elif result == 'RECONCILED_DONE' and phase == _REWRITE_PHASE:
+                        new_s = _J_RECONCILED
+                    else:
+                        raise ValueError('invalid journal transition')
+                elif result == 'RECONCILED_DONE' and old_s == _J_ERROR and phase == _REWRITE_PHASE:
+                    new_s = _J_RECONCILED
+                else:
+                    raise ValueError('invalid journal transition')
+                states[n] = (new_s << 2) | phase
+                updates[n] = result
+                if len(updates) >= 16384:
+                    cur.executemany(update_sql, ((r, i) for i, r in updates.items()))
+                    updates.clear()
+    if updates:
+        cur.executemany(update_sql, ((r, i) for i, r in updates.items()))
+        updates.clear()
     db.commit()
     def append(events, reasons=None):
         record = dict(manifest=key, events=events)
@@ -1368,16 +1572,25 @@ def journal(stack, root, key, db, act, existing=False):
 def preflight(db, filesystems, args):
     recovering = getattr(args, 'mode', None) == 'reconcile'
     costs = Counter()
+    ins = db.cursor()
+    seen = set()
     for name, raw, cost, result in db.execute('SELECT target,raw,cost,result FROM jobs ORDER BY id'):
         if STOP.is_set():
             raise KeyboardInterrupt
-        op = json.loads(raw)
+        op = _loads_canonical(raw)
         if cost and result not in COMPLETE:
             costs[name] += cost
+        is_dir = directory_op(op)
         for rawname in op['paths']:
             p = path(rawname)
-            rel = p if directory_op(op) else (p.rpartition(b'/')[0] or b'.')
-            if db.execute('INSERT OR IGNORE INTO dirs VALUES(?,?)', (name, rel)).rowcount:
+            rel = p if is_dir else (p.rpartition(b'/')[0] or b'.')
+            key_dir = (name, rel)
+            if key_dir in seen:
+                continue
+            if len(seen) >= 16384:
+                seen.clear()
+            seen.add(key_dir)
+            if ins.execute('INSERT OR IGNORE INTO dirs VALUES(?,?)', key_dir).rowcount:
                 try:
                     if scan_directory(filesystems[name], rel) and (recovering or getattr(args, 'apply', False)):
                         raise ValueError('stray .metafix-* entry; reconcile before apply')
@@ -1574,17 +1787,26 @@ def job_groups(db, batch_size):
 
 def perform(db, fs, args, append, native, counts):
     used = exhausted = 0
+    impact = Counter()
+    impact_sql = 'INSERT INTO impact VALUES(?,?,?,?) ON CONFLICT(ds,top,result) DO UPDATE SET n=n+excluded.n'
     if not append:
         db.execute('CREATE TABLE impact(ds TEXT,top TEXT,result TEXT,n INTEGER, '
                    'PRIMARY KEY(ds,top,result)) WITHOUT ROWID')
+
+    def flush_impact():
+        if impact:
+            db.executemany(impact_sql, ((ds, top, res, n) for (ds, top, res), n in impact.items()))
+            impact.clear()
 
     def record(op, result):
         counts[result] += 1
         if not append:
             raw = path(op['paths'][0])
-            top = raw.split(b'/')[0] if directory_op(op) or b'/' in raw else b'.'
-            db.execute('INSERT INTO impact VALUES(?,?,?,1) ON CONFLICT(ds,top,result) '
-                       'DO UPDATE SET n=n+1', (target(op['snapshot'])[0], ma.esc(top), result))
+            slash = raw.find(b'/')
+            top = raw[:slash] if slash >= 0 else (raw if directory_op(op) else b'.')
+            impact[(target(op['snapshot'])[0], ma.esc(top), result)] += 1
+            if len(impact) >= 4096:
+                flush_impact()
 
     workers = Workers(args.jobs, lambda op: execute(op, fs[op['snapshot']], native, args))
     try:
@@ -1599,11 +1821,11 @@ def perform(db, fs, args, append, native, counts):
                 batch = []
                 for n, raw, cost, previous, _ in rows:
                     if previous in COMPLETE:
-                        record(json.loads(raw), CLASSES[phase] + ':RESUMED')
+                        record(_loads_canonical(raw), CLASSES[phase] + ':RESUMED')
                     elif cost + used > args.max_bytes:
-                        record(json.loads(raw), 'REWRITE:BUDGET')
+                        record(_loads_canonical(raw), 'REWRITE:BUDGET')
                     else:
-                        batch.append((n, json.loads(raw)))
+                        batch.append((n, _loads_canonical(raw)))
                         used += cost
                         if (not grouped and append and batch[-1][1]['op'] == 'DIR_TOUCH' and
                                 batch[-1][1]['zap'] == 'fat' and args.fat_zap == 'random'):
@@ -1648,6 +1870,7 @@ def perform(db, fs, args, append, native, counts):
     finally:
         workers.close()
     if not append:
+        flush_impact()
         for ds, top, result, n in db.execute('SELECT * FROM impact ORDER BY ds,top,result'):
             print('PRECHECK', dump(dict(dataset=ds, top=top, result=result, count=n)).decode().strip())
 
@@ -1694,19 +1917,24 @@ def name_parent(root, raw, dev, live, spot):
         if raw == b'.':
             yield parent, raw
             return
+        last_i = len(parts) - 1
         for i, part in enumerate(parts):
             error = ChangedSince if live and spot else Mismatch
             verify('parent mount', error=error, dev=(dev, os.fstat(parent).st_dev))
-            last = i == len(parts)-1
+            last = i == last_i
+            check_stray = live and last
+            want = os.fsdecode(part)
             found = False
             with os.scandir(parent) as entries:
                 for entry in entries:
-                    name = os.fsencode(entry.name)
-                    if live and last and name.lower().startswith(PREFIX):
-                        raise Mismatch('stray stage', {'stage':(None, name)})
-                    if name == part:
+                    ename = entry.name
+                    if check_stray and ename.startswith('.'):
+                        bname = os.fsencode(ename)
+                        if bname.lower().startswith(PREFIX):
+                            raise Mismatch('stray stage', {'stage':(None, bname)})
+                    if ename == want:
                         found = True
-                        if not (live and last):
+                        if not check_stray:
                             break
             if not found:
                 raise error('missing exact name', {'path':(raw, None)})
@@ -1715,7 +1943,7 @@ def name_parent(root, raw, dev, live, spot):
         yield parent, parts[-1]
 
 
-def proof_names(root, names, dev, op, live, pinned_stat=None, spot=False):
+def proof_names(root, names, dev, op, live, pinned_stat=None, spot=False, open_stack=None, fd_out=None):
     first = pinned_stat
     changed = None
     for raw in names:
@@ -1731,6 +1959,8 @@ def proof_names(root, names, dev, op, live, pinned_stat=None, spot=False):
                        dev=(dev, st.st_dev), ino=(expected, st.st_ino),
                        regular=(True, stat.S_ISREG(st.st_mode)), nlink=(len(names), st.st_nlink),
                        size=(op['size'], st.st_size), **stat_pairs(first, st, 'mtime_ns ctime_ns'))
+                if open_stack is not None:
+                    fd_out.append(open_stack.enter_context(opened(parent, leaf, READ | getattr(os, 'O_NOATIME', 0))))
         except ChangedSince as exc:
             # A later link's parent may still contain a stray stage.
             changed = changed or exc
@@ -1760,9 +1990,14 @@ def prove_file(op, fs, meter):
         pinned = []
         evidence = []
         for root, dev, live in sides:
-            st = proof_names(root, names, dev, op, live, spot=spot)
-            with exact_parent(root, names[0], dev, live, spot) as (parent, leaf):
-                fd = stack.enter_context(opened(parent, leaf, READ | getattr(os, 'O_NOATIME', 0)))
+            if len(names) == 1:
+                fd_box = []
+                st = proof_names(root, names, dev, op, live, spot=spot, open_stack=stack, fd_out=fd_box)
+                fd = fd_box[0]
+            else:
+                st = proof_names(root, names, dev, op, live, spot=spot)
+                with exact_parent(root, names[0], dev, live, spot) as (parent, leaf):
+                    fd = stack.enter_context(opened(parent, leaf, READ | getattr(os, 'O_NOATIME', 0)))
             verify('file changed on open', **stat_pairs(st, os.fstat(fd), 'dev ino size mtime_ns ctime_ns nlink'))
             safe_flags(st)
             safe_linux(fd)
@@ -1799,12 +2034,12 @@ def prove_parents(op, fs):
 def entry_type(entry):
     # Use d_type where available, falling back to lstat for special files
     # and DT_UNKNOWN. Never follow a child or compare child inode numbers.
-    if entry.is_symlink():
-        return stat.S_IFLNK
-    if entry.is_dir(follow_symlinks=False):
-        return stat.S_IFDIR
     if entry.is_file(follow_symlinks=False):
         return stat.S_IFREG
+    if entry.is_dir(follow_symlinks=False):
+        return stat.S_IFDIR
+    if entry.is_symlink():
+        return stat.S_IFLNK
     return stat.S_IFMT(entry.stat(follow_symlinks=False).st_mode)
 
 
@@ -1816,7 +2051,7 @@ def entry_pairs(old, new):
             for entry in stream:
                 if STOP.is_set():
                     raise KeyboardInterrupt
-                name = os.fsencode(entry.name)
+                name = entry.name
                 if not mask or hash(name) & mask == bucket:
                     yield name, entry_type(entry)
 
@@ -1834,15 +2069,20 @@ def entry_pairs(old, new):
         before += len(expected)
         for name, kind in entries(new, mask, bucket):
             after += 1
-            if name.lower().startswith(PREFIX):
-                diffs.setdefault('stage', (None, name))
+            if name.startswith('.'):
+                bname = os.fsencode(name)
+                if bname.lower().startswith(PREFIX):
+                    diffs.setdefault('stage', (None, bname))
             prior = expected.pop(name, None)
             if prior is None:
-                diffs.setdefault('entry_name', (None, name))
+                if 'entry_name' not in diffs:
+                    diffs['entry_name'] = (None, os.fsencode(name))
             elif prior != kind:
-                diffs.setdefault('d_type', ((name, prior), (name, kind)))
-        if expected:
-            diffs.setdefault('entry_name', (next(iter(expected)), None))
+                if 'd_type' not in diffs:
+                    bname = os.fsencode(name)
+                    diffs['d_type'] = ((bname, prior), (bname, kind))
+        if expected and 'entry_name' not in diffs:
+            diffs['entry_name'] = (os.fsencode(next(iter(expected))), None)
     return dict(diffs, entry_count=(before, after))
 
 
@@ -1877,30 +2117,62 @@ def prove_directory(op, fs):
         return op['oid']
 
 
+def _sample_threshold(percent):
+    if percent >= 100:
+        return None
+    numerator, denominator = percent.as_integer_ratio()
+    den = 100 * denominator
+    threshold = ((numerator << 256) + den - 1) // den
+    if threshold >= (1 << 256):
+        return None
+    if threshold <= 0:
+        return b''
+    return threshold.to_bytes(32, 'big')
+
+
+def _make_sampler(seed, percent):
+    limit = _sample_threshold(percent)
+    if limit is None:
+        return lambda kind, n: True
+    if not limit:
+        return lambda kind, n: False
+    bases = {kind: hashlib.sha256(dump([seed, kind, 0])[:-3]) for kind in CLASSES}
+
+    def select(kind, n):
+        h = bases[kind].copy()
+        h.update(b'%d]\n' % n)
+        return h.digest() < limit
+
+    return select
+
+
 def sample_hash(seed, kind, n):
     return digest(dump([seed, kind, n]))
 
 
 def sampled(seed, kind, n, percent):
-    if percent == 100:
+    limit = _sample_threshold(percent)
+    if limit is None:
         return True
-    numerator, denominator = percent.as_integer_ratio()
-    roll = int(sample_hash(seed, kind, n), 16)
-    return roll * 100 * denominator < (numerator << 256)
+    if not limit:
+        return False
+    return hashlib.sha256(dump([seed, kind, n])).digest() < limit
 
 
 def cover_done(db, root, manifest, seed):
     # Only journal replay tells us which classes missed every DONE row.
-    missing = db.execute("""SELECT phase FROM jobs WHERE result='DONE'
-                            EXCEPT SELECT phase FROM jobs WHERE result='DONE' AND raw IS NOT NULL""")
+    missing = db.execute("SELECT phase FROM jobs WHERE result='DONE' GROUP BY phase HAVING COUNT(raw)=0")
     extra = set()
     for phase, in missing:
+        base = hashlib.sha256(dump([seed, CLASSES[phase], 0])[:-3])
         rows = db.execute("SELECT id FROM jobs WHERE result='DONE' AND phase=?", (phase,))
         best = None
         for n, in rows:
             if STOP.is_set():
                 raise KeyboardInterrupt
-            rank = (sample_hash(seed, CLASSES[phase], n), n)
+            h = base.copy()
+            h.update(b'%d]\n' % n)
+            rank = (h.digest(), n)
             if best is None or rank < best:
                 best = rank
         if best is not None:
@@ -2031,8 +2303,7 @@ def apply(args):
             percent = args.sample_percent if args.sample_percent is not None else 100
             summary = {kind:dict(VERIFIED_DONE=0, CHANGED_SINCE=0, UNRESOLVED=0, SKIPPED=0, checked=0, bytes_hashed=0)
                        for kind in CLASSES}
-            def select(kind, n):
-                return sampled(seed, kind, n, percent)
+            select = _make_sampler(seed, percent)
             print('verify-done seed', ascii(seed), 'sample_percent', percent, flush=True)
             progress = ma.Progress()
             done = threading.Event()
